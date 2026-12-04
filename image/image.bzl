@@ -16,8 +16,6 @@ ImageToolsInfo = provider(
     doc = "The pinned drivers every image rule and terminal output runs.",
     fields = {
         "archive": provider_field(Dependency),
-        "artifacts": provider_field(Dependency),
-        "boot": provider_field(Dependency),
         "convert": provider_field(Dependency),
         "ddi": provider_field(Dependency),
         "layer": provider_field(Dependency),
@@ -32,8 +30,6 @@ ImageToolsInfo = provider(
 
 _TOOLS = [
     "archive",
-    "artifacts",
-    "boot",
     "convert",
     "ddi",
     "layer",
@@ -241,6 +237,11 @@ def image_providers(
         image.sbom,
     ] + extra
 
+# Only an `image.layer()` target provides ImageLayerInfo. `image.ops.copy()` copies the tree of a target that
+# provides it, and copies every other target as its default output. A product such as an archive provides
+# ImageInfo as well, so ImageInfo can't tell a layer from a product.
+ImageLayerInfo = provider(fields = {})
+
 ImageInstallInfo = provider(
     doc = "Packages and operations a target contributes to any image installing it.",
     fields = {
@@ -261,7 +262,7 @@ SelectableArtifact = str | Artifact | Select
 
 # Operations replayed by the layer driver.
 
-def _run(cmd: list[SelectableArtifact] | Select, env: dict[str, Selectable] = {}, chroot: bool | Select = False) -> LayerOperation:
+def _run(cmd: list[SelectableArtifact | tuple] | Select, env: dict[str, Selectable] = {}, chroot: bool | Select = False) -> LayerOperation:
     """Run `cmd` against the image, either with the box's tooling or the image's own.
 
     By default the box supplies the userspace and the image is mounted at /buildroot. With
@@ -270,13 +271,15 @@ def _run(cmd: list[SelectableArtifact] | Select, env: dict[str, Selectable] = {}
     either way and a script the repository owns can simply be run. A chrooted command writes its outputs
     to paths in the image because its project working directory is read-only.
 
-    An argument names a build artifact by being one, or by spelling `$(location //target)` in a
-    BUCK file. Buck's macro parser claims `$(...)`, so a shell substitution has to be written
+    An argument names a build artifact by being one, by spelling `$(location //target)` in a
+    BUCK file, or by naming a file of the BUCK file's package with `image.ops.source()`. A plain argument
+    that names a file of the project fails the build, because Buck doesn't rebuild the image when such a
+    file changes. Buck's macro parser claims `$(...)`, so a shell substitution has to be written
     `\\$(...)`; an unescaped one fails to parse rather than reaching the shell.
     """
     return ("run", cmd, _environment(env), chroot)
 
-def _python(cmd: list[SelectableArtifact], env: dict[str, Selectable] = {}, chroot: bool | Select = False) -> LayerOperation:
+def _python(cmd: list[SelectableArtifact | tuple], env: dict[str, Selectable] = {}, chroot: bool | Select = False) -> LayerOperation:
     """Run a python script against the image, with the interpreter Buck already pins.
 
     `chroot` picks the image's view exactly as it does for `run`: mounted at /buildroot by default,
@@ -291,6 +294,10 @@ def _python(cmd: list[SelectableArtifact], env: dict[str, Selectable] = {}, chro
     if not cmd:
         fail("python: cmd must not be empty")
     return ("python", cmd, _environment(env), chroot)
+
+def _source(path: str) -> tuple:
+    """Name a file of the BUCK file's package as an argument of `run` or `python`."""
+    return ("source", path)
 
 def _environment(env: dict[str, Selectable]) -> dict[str, Selectable]:
     return {name: env[name] for name in sorted(env)}
@@ -312,12 +319,26 @@ def _remove(path: Selectable) -> LayerOperation:
     return ("remove", path)
 
 def _copy(source: SelectableArtifact | None, destination: Selectable) -> LayerOperation:
-    """Copy a declared artifact to an absolute path in the image.
+    """Copy a declared artifact or the tree of an image layer to an absolute path in the image.
+
+    A layer's tree keeps the modes, extended attributes and hardlinks it has in the layer. The destination
+    must not exist yet or be an empty directory, and it gets the mode of the layer's root directory.
 
     A `select()` may resolve `source` to `None`, in which case nothing is copied: that is how a
     tree only some distributions ship is one operation rather than a target per distribution.
     """
     return ("copy", source, destination)
+
+def _copy_source(source: Dependency | Artifact) -> Artifact | list[Artifact]:
+    """Resolve the source of a copy to an artifact, or to the snapshot stores of an image layer."""
+    if isinstance(source, Artifact):
+        return source
+    if source.get(ImageLayerInfo) != None:
+        return source[ImageInfo].layers
+    outputs = source[DefaultInfo].default_outputs
+    if len(outputs) != 1:
+        fail("image copy: {} must have exactly one default output, not {}".format(source.label, len(outputs)))
+    return outputs[0]
 
 def _install_from(target: str) -> LayerOperation:
     """Install what an `image_install()` target needs and apply the operations it attaches."""
@@ -336,9 +357,10 @@ def expand_install_from(ops: list[typing.Any]) -> (list[str], list[typing.Any]):
             info = operation[1][ImageInstallInfo]
             packages += info.packages
             expanded += info.operations
-        elif operation[0] == "copy" and operation[1] == None:
-            # A select chose no source for this configuration.
-            pass
+        elif operation[0] == "copy":
+            # A select can choose no source for this configuration.
+            if operation[1] != None:
+                expanded.append(("copy", _copy_source(operation[1]), operation[2]))
         else:
             expanded.append(operation)
     return packages, expanded
@@ -467,6 +489,7 @@ ops = struct(
     write_file = _write_file,
     remove = _remove,
     copy = _copy,
+    source = _source,
     merge_os_release = _merge_os_release,
     install_systemd_boot = _install_systemd_boot,
     depmod = _depmod,
@@ -482,12 +505,19 @@ def _encode_operation(operation: LayerOperation, python: Dependency) -> LayerOpe
     # -B: the script and its imports are project sources, which no build may write bytecode into.
     prefix = [specs.executable(python), "-B"] if operation[0] == "python" else []
 
-    # A box argument is a plain string, an artifact, or a resolved $(location) macro.
+    # A box argument is a plain string, an artifact, a source, or a resolved $(location) macro.
+    arguments = prefix + [argument[1] if isinstance(argument, tuple) else argument for argument in operation[1]]
+
+    # The driver fails on a plain argument that names a file of the project. It skips the indexes of
+    # the arguments that Buck tracks as inputs. A $(location) macro resolves to a path below buck-out,
+    # which the driver skips as well.
+    inputs = [index for index, argument in enumerate(arguments) if index < len(prefix) or isinstance(argument, Artifact)]
     return (
         "run",
-        prefix + [specs.argument(argument) for argument in operation[1]],
+        [specs.argument(argument) for argument in arguments],
         operation[2],
         operation[3],
+        inputs,
     )
 
 def _install_specs(
@@ -744,7 +774,7 @@ IMAGE_OPERATION_ATTR = attrs.one_of(
     # the same command with the interpreter the rule holds in front of it.
     attrs.tuple(
         attrs.enum(["run", "python"]),
-        attrs.list(attrs.arg()),
+        attrs.list(attrs.one_of(attrs.tuple(attrs.enum(["source"]), attrs.source()), attrs.arg())),
         attrs.dict(attrs.string(), attrs.string()),
         attrs.bool(),
     ),
@@ -768,7 +798,9 @@ IMAGE_OPERATION_ATTR = attrs.one_of(
     ),
     attrs.tuple(
         attrs.enum(["copy"]),
-        attrs.option(attrs.source(allow_directory = True)),
+        # A label coerces as a dependency, so that expand_install_from() can tell a layer from other
+        # targets. A project path is not a label and coerces as a source.
+        attrs.option(attrs.one_of(attrs.dep(), attrs.source(allow_directory = True))),
         attrs.string(),
     ),
     attrs.tuple(
@@ -839,6 +871,7 @@ def _image_impl(ctx: AnalysisContext) -> list[Provider]:
     return image_providers(
         default_outputs = image.layers[-1:],
         image = image,
+        extra = [ImageLayerInfo()],
     )
 
 _image = rule(
@@ -905,9 +938,12 @@ def _image_install_impl(ctx: AnalysisContext) -> list[Provider]:
     copies = {}
     for operation in operations:
         if operation[0] == "copy":
-            copies[operation[1].short_path] = operation[1]
+            # Stores of different targets can have the same short path, such as `snapshot`. The copies are
+            # therefore keyed by artifact.
+            for source in operation[1] if isinstance(operation[1], list) else [operation[1]]:
+                copies[source] = None
     return [
-        DefaultInfo(default_outputs = [copies[path] for path in sorted(copies)]),
+        DefaultInfo(default_outputs = list(copies)),
         ImageInstallInfo(
             operations = operations,
             packages = sorted({package: None for package in ctx.attrs.packages + from_targets}),

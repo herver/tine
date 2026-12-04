@@ -4,14 +4,10 @@
 """The axis an image's distribution is selected on."""
 
 load("@prelude//:rules.bzl", "constraint_setting", "constraint_value")
-load("@settings//:settings.bzl", "SETTINGS")
+load("//:settings.bzl", "SETTINGS")
 load("//box:defs.bzl", "box")
 load("//platform:architecture.bzl", "architecture")
 load(":defs.bzl", "distribution")
-
-# Buck fails to load this package when it reads a field that `SETTINGS` doesn't have. A project's
-# settings.bzl can predate a field, so read every field with a default.
-_TOOLS_BOX = getattr(SETTINGS, "tools_box", struct())
 
 constraint_setting(
     name = "distribution",
@@ -67,6 +63,31 @@ box.sh_test(
     ],
 )
 
+# distribution.packages() adds the list of the family's key and the list of the release's key to the common
+# packages. The arch family has no key, so arch.rolling gets the list of the `DEFAULT` key. The arguments
+# are the packages that distribution.packages() returns, `--`, and the expected packages from a plain
+# select().
+box.sh_test(
+    name = "packages-test",
+    box = "//tools:dev.box",
+    script = 'actual=(); while [[ "$1" != -- ]]; do actual+=("$1"); shift; done; shift; [[ "${actual[*]}" == "$*" ]]',
+    args = distribution.packages(
+        ["common"],
+        {
+            "DEFAULT": ["default"],
+            "debian": ["family"],
+            "fedora": ["family"],
+            "fedora.rawhide": ["release"],
+        },
+    )
+    + ["--"]
+    + select({
+        "catalog//:arch.rolling.distribution": ["common", "default"],
+        "catalog//:debian.testing.distribution": ["common", "family"],
+        "catalog//:fedora.rawhide.distribution": ["common", "family", "release"],
+    }),
+)
+
 # A box whose release is a select() on the distribution takes this as its incoming transition.
 distribution.box_host(name = "release.host")
 
@@ -79,7 +100,7 @@ distribution.box_host(name = "release.host")
 # the root box of the default release.
 box.new(
     name = "tools.box",
-    additional_repositories = getattr(_TOOLS_BOX, "additional_repositories", []),
+    additional_repositories = SETTINGS.tools_box.additional_repositories,
     packages = (
         [
             "ca-certificates",
@@ -87,6 +108,7 @@ box.new(
             "e2fsprogs",
             "erofs-utils",
             "mtools",
+            "squashfs-tools",
             "systemd-ukify",
             "zstd",
             # Signing with a PKCS#11 token loads pkcs11-provider, which loads p11-kit's client module.
@@ -179,7 +201,7 @@ box.new(
                 "x86_64": ["edk2-ovmf", "qemu-system-x86-core"],
             }),
         })
-        + getattr(_TOOLS_BOX, "packages", [])
+        + SETTINGS.tools_box.packages
     ),
     release = distribution.release_target("release"),
     parent = distribution.release_target("box"),

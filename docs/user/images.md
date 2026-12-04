@@ -16,9 +16,10 @@ clears. Every file in an image is owned by uid and gid 0, so a setgid `tty` bina
 the root group. Replace suid and sgid executables with socket-activated services and other safer
 alternatives.
 
-`image.ops.copy` gives a copied file mode 0755 if it is executable and 0644 otherwise, and creates missing
-directories with mode 0755. git only stores the executable bit, so the image doesn't depend on the umask of
-your checkout. To give a file another mode, run `chmod` in an `image.ops.run()` operation.
+When `image.ops.copy` copies a file from the project or from a target, it gives the file mode 0755 if it is
+executable and 0644 otherwise, and creates missing directories with mode 0755. git only stores the executable
+bit, so the image doesn't depend on the umask of your checkout. A copy of an `image.layer()` keeps the modes of
+the layer instead. To give a file another mode, run `chmod` in an `image.ops.run()` operation.
 
 Image operations see the modes, modification times, user extended attributes and explicit hardlinks of their
 parent snapshot. Snapshots keep nanosecond timestamps, and capture clamps them to `SOURCE_DATE_EPOCH`. Cpio
@@ -109,9 +110,10 @@ root box of the release that the build chooses, and images build in it. The tool
 the built images. How a box bootstraps itself is described in [architecture.md](../design/architecture.md).
 
 The `settings.bzl` file of the `settings` cell defines a `SETTINGS` struct. Its `tools_box` field lists the
-packages and local repositories that the tools box installs in addition to its own. tine's own `settings`
-cell lists none. To add some, declare a `settings` cell of your own in `tine.toml`. Your project keeps
-tine's catalog:
+packages and local repositories that the tools box installs in addition to its own. Its `package_manager`
+field lists the repositories that the package manager of each release, `<family>.<release>.package-manager`,
+installs packages from in addition to the repositories of the release. tine's own `settings` cell lists none.
+To add some, declare a `settings` cell of your own in `tine.toml`. Your project keeps tine's catalog:
 
 ```toml
 [buckconfig.cells]
@@ -120,25 +122,36 @@ tine = "tine"
 settings = "tine-settings"
 ```
 
-Your `settings.bzl` only needs the fields that you change. To build images with a locally built systemd,
-list its repository in `tine-settings/settings.bzl`:
+Your `settings.bzl` only needs the fields that you change. To build images with a locally built systemd and
+to install that systemd in the images, list its repository in the `package_manager` and `tools_box` fields
+of `tine-settings/settings.bzl`:
 
 ```Starlark
 load("@tine//distribution:defs.bzl", "distribution")
 
 SETTINGS = struct(
+    package_manager = struct(
+        additional_repositories = distribution.select({
+            "DEFAULT": [],
+            "fedora.rawhide": ["root//packages:systemd.repository"],
+        }),
+    ),
     tools_box = struct(
         additional_repositories = distribution.select({
             "DEFAULT": [],
-            "fedora": ["root//packages:systemd.repository"],
+            "fedora.rawhide": ["root//packages:systemd.repository"],
         }),
     ),
 )
 ```
 
-The tools box prefers the packages of a local repository over those of its release (see
-[box.md](box.md#installing-locally-built-packages)). The repository has to be visible to
-`tine//distribution`. A repository is built for one distribution, so select it per distribution.
+If a local repository and the release contain the same package, the tools box and the package manager of the
+release install the package from the local repository (see
+[box.md](box.md#installing-locally-built-packages)). A buildroot installs packages without the repositories
+of `SETTINGS.package_manager`. The repository has to be visible to `tine//distribution` and to the root
+package of the `catalog` cell. A repository is built for one release, so key it on that release, such as
+`fedora.rawhide`. Give the select an empty `DEFAULT` list. Without `DEFAULT`, `buck build catalog//...`
+fails, because it builds the package manager of every release without choosing a distribution.
 
 ## Commands
 
@@ -233,11 +246,14 @@ and persists exactly one snapshot:
 - `image.ops.run([...])` executes a command against the image. By default the box supplies the userspace and
   the image is mounted at `/buildroot`; with `chroot = True` the command runs inside the image with its
   own binaries instead. Either takes an `env` argument that overlays variables on that command's
-  environment. An argument names a build artifact by being one, or by spelling `$(location //target)` in
-  a BUCK file, and it resolves the same in both modes: a chrooted command gets the project bind-mounted
-  read-only at a fixed path under `/run`, which is also its working directory. Write generated files
-  to paths in the image rather than to the working directory. Running a script the repository
-  owns is therefore just `image.ops.run(["/usr/bin/bash", "$(location :setup.sh)"], chroot = True)`. Buck's
+  environment. An argument names a build artifact by being one, by spelling `$(location //target)` in
+  a BUCK file, or by naming a file of the BUCK file's package with `image.ops.source("setup.sh")`. Buck
+  rebuilds the image when such a file changes. A plain argument that names a file of the project fails the
+  build, because Buck wouldn't rebuild the image when the file changes. Arguments resolve the same in both
+  modes: a chrooted command gets the project bind-mounted read-only at a fixed path under `/run`, which is
+  also its working directory. Write generated files to paths in the image rather than to the working
+  directory. To run a script of the package, use
+  `image.ops.run(["/usr/bin/bash", image.ops.source("setup.sh")], chroot = True)`. Buck's
   macro parser claims `$(...)`, so a shell substitution has to be written `\$(...)`; an unescaped one fails
   to parse rather than silently reaching the shell.
 - `image.ops.python([...])` runs a python script against the image without the image needing python: it is an
@@ -247,9 +263,12 @@ and persists exactly one snapshot:
   at `/buildroot` or has it as its own root; in the chrooted case nothing of the interpreter reaches the
   snapshot, because the project bind carrying it lives under `/run`.
 - `image.ops.copy` introduces a declared Buck artifact at an absolute image path; `image.ops.mkdir` and
-  `image.ops.symlink` mutate the same root. `image.ops.remove` treats its absolute path as a glob pattern,
-  including recursive `**`, and removes every matching file, symlink, or directory tree. A pattern that
-  matches nothing does nothing.
+  `image.ops.symlink` mutate the same root. Given an `image.layer()` target, `image.ops.copy` copies the tree
+  of the layer, including the files of its parents, with the modes, extended attributes and hardlinks it has
+  in the layer. The destination must be missing or an empty directory, and it gets the mode of the root
+  directory of the layer. A product such as an `image.archive()` or a DDI is copied as its file.
+  `image.ops.remove` treats its absolute path as a glob pattern, including recursive `**`, and removes every
+  matching file, symlink, or directory tree. A pattern that matches nothing does nothing.
 - `image.ops.depmod()`, `image.ops.hwdb()`, `image.ops.locale_gen()` and `image.ops.preset()` build the state
   installed packages only describe (below).
 - `image.ops.install_from` installs what another target needs and applies the operations it attaches (see
@@ -351,10 +370,10 @@ image.disk(
 
 `packages`, `package_sets`, and `ops` are added to the defaults, never replace them: the release's `initrd`
 package set and the operations every initrd needs (`/init`, `/etc/initrd-release`, and the databases an
-initrd never reads) apply either way. `compression` picks how the cpio the UKI carries is packed, default
-`zstd`, and `strip_pkgdb` (default true) keeps the package database out of it while `[pkgdb]` still reports
-it from the tree. `install_docs` and `install_langs` default the other way round from an OS image, since
-documentation and translations only cost an initrd boot memory.
+initrd never reads) apply either way. `compression` picks how the cpio the UKI contains is packed when
+compression is on (see "Compression"), default `zstd`, and `strip_pkgdb` (default true) keeps the package
+database out of it while `[pkgdb]` still reports it from the tree. `install_docs` and `install_langs` default
+the other way round from an OS image, since documentation and translations only cost an initrd boot memory.
 
 Every initrd can import system credentials, such as an SSH key, from a cloud's instance metadata service
 (IMDS). systemd's IMDS generator enables that (together with networkd to reach the service) on a cloud
@@ -468,8 +487,6 @@ when needed:
   a `secure_boot_key`, the UKI and its embedded kernel are signed for Secure Boot. With a
   `sign_expected_pcr_key`, a signed expected-PCR 11 policy covers each profile; set its `sign_expected_pcr`
   to false to opt out;
-- `image.bootable` selects a kernel and matching initrd from a logical image, exposed as `[uki]`, `[kernel]`,
-  and `[initrd]` subtargets, and `[cmdline]`, the base command line of the UKI, for a direct kernel boot;
 - `image.vm` runs the image's qcow2 (or raw) ephemerally, from its ESP or by a direct kernel boot, with the
   `systemd-vmspawn`, QEMU and OVMF stack of the tools box
   of the image's release, and binds the DDIs in `extensions` into the guest, where systemd merges them at
@@ -480,16 +497,17 @@ when needed:
   firmware without pre-enrolled keys, so an image carrying `loader/keys/auto` enrollment files enrolls them
   on first boot and then boots with Secure Boot enforced, and attaches a software TPM so the UKI's signed
   expected-PCR policy is measured. `tpm` overrides that either way: true attaches one without Secure
-  Boot, false leaves it out with Secure Boot. Unset and without Secure Boot, the guest has no TPM.
+  Boot, false leaves it out with Secure Boot. Unset and without Secure Boot, the guest has no TPM. It
+  provides `image.VmInfo`.
 
 `image.archive` builds one logical image from operations and writes it as a deterministic tar or newc cpio
-archive, optionally zstd-compressed (`compression = "zstd"`). `image.sysext`, `image.confext` and
-`image.extension` are the compositions for extension DDIs (see "Extensions" below), and `image.portable` is
-the composition for portable service images (see "image.portable" below). `image.archive`, the extension
-rules, `image.portable` and `image.disk` start their image from `package_manager`, or add their
-operations on top of the image in `parent`. Without either, they start their image from the package manager
-of the distribution that the build chooses. Every composition takes `install_docs` and passes it to the image
-it builds.
+archive, zstd-compressed with `compression = "zstd"` when compression is on (see "Compression").
+`image.sysext`, `image.confext` and `image.extension` are the compositions for extension DDIs (see
+"Extensions" below), and `image.portable` is the composition for portable service images (see
+"image.portable" below). `image.archive`, the extension rules, `image.portable` and `image.disk` start their
+image from `package_manager`, or add their operations on top of the image in `parent`. Without either, they
+start their image from the package manager of the distribution that the build chooses. Every composition
+takes `install_docs` and passes it to the image it builds.
 
 Each composition publishes one product target that also provides its logical filesystem as `image.ImageInfo`.
 `image.archive` defaults to its archive and provides `image.ImageArchiveInfo`, which names the format of the
@@ -514,6 +532,30 @@ rules expose their supply-chain artifacts as subtargets:
 
 The product targets provide `image.ImageSbomInfo` for typed consumers. Buck builds an optional artifact
 only when it is requested, so declaring these views costs nothing on a default build.
+
+### Compression
+
+The erofs partitions, initrds and archives of an image are uncompressed by default. On a filesystem with
+reflinks, such as btrfs or XFS, an uncompressed erofs partition or archive shares its data blocks with the
+files of the image, and a build spends no time on compression. `[raw.zst]` and `[vmdk]` are compressed
+formats and are always compressed. With compression off, `[qcow2]` also shares its data blocks with the raw
+disk. A released image is downloaded and deployed, where its size matters. To compress it, set `compression =
+true` in the `[tine]` section of `.buckconfig` for the build of the release, or pass `-c
+tine.compression=true` to it.
+
+With compression on, each image compresses its outputs the way its attributes say:
+
+- An erofs partition takes `compression` and `compression_level` from `image.partition()`. Without
+  `compression`, it is compressed with zstd, at `compression_level` or else at level 3. `compression =
+  "none"` keeps it uncompressed. When every erofs partition of a disk is compressed, the disk also gives
+  `mkfs.erofs` the options that make a compressed partition small (see `mkfs_options` under "image.disk").
+- `image.sysext`, `image.confext`, `image.extension` and `image.portable` take `compression` and
+  `compression_level` for their root partition, with the same defaults.
+- `image.initrd` and `image.archive` take `compression`, `"zstd"` or `"none"`. An initrd defaults to
+  `"zstd"`, and an archive to `"none"`.
+
+With compression off, every one of these outputs is uncompressed, whatever its attributes say. An archive
+then has no `.zst` suffix.
 
 ### Extensions
 
@@ -548,7 +590,8 @@ except another extension. Without `parent`, the DDI contains the whole tree of t
 erofs root partition, its verity hash partition and, with `verity_key`, a signature over the verity root
 hash. A host validates the signature against the certificates in its `/usr/lib/verity.d/`, and enforces it
 only where its image policy says so (see "Example targets" below). The DDI contains no os-release and no
-package database.
+package database. `compression` and `compression_level` pick how the root partition is compressed when
+compression is on (see "Compression").
 
 When the host and the extension come from different projects, sign the extension with
 `image.derived_signing_key()`. It derives an ECDSA P-256 pair from the target name, so every project that
@@ -631,27 +674,34 @@ first `_`, and attaches the units whose names start with that image name: `webap
 `webapp-worker.service` or `webapp@.service`. The target defaults to its DDI and provides `image.DdiInfo`,
 with the same `[roothash]`, `[disk-manifest]` and `[manifest]` subtargets as an extension. It takes an
 optional `package_manager` or `parent`, the operations and packages of any composition, and `version`,
-`arch`, `seed` and `verity_key`.
+`arch`, `seed`, `verity_key`, `compression` and `compression_level`. Like the root partition of an extension,
+the root partition is only compressed when compression is on.
 
 ### image.disk
 
-`image.disk()` composes the partitions in `definitions` into a GPT disk. A bootable disk also contains
-systemd-boot, the initrd and versioned UKIs in its ESP. Most attributes parameterize the terminal rules
-described above.
+`image.disk()` composes the partitions in `definitions` into a GPT disk. A bootable disk with an ESP also
+contains systemd-boot, the initrd and versioned UKIs in it. A VM (especially a confidential one) can also
+boot its kernel directly; for that, its kernel, initrd and command line are files beside the disk. Most
+attributes parameterize the terminal rules described above.
 
 Required attributes:
 
 - `ops` (operation list): Build the root filesystem layer; passed on to `image.layer`.
-- `definitions` (list of `image.partition()` descriptors): Partition layout; `image.DEFAULT_ROOT_PARTITIONS`,
-  `image.DEFAULT_USR_VERITY_PARTITIONS`, and `image.DEFAULT_SIGNED_USR_VERITY_PARTITIONS` are reusable
-  conventional layouts; a bootable disk needs system and ESP partitions. A partition label can't contain
-  `%`, because repart would expand it as a specifier from the build box rather than from the image.
+- `definitions` (list of `image.partition()` descriptors): Partition layout; `image.DEFAULT_ROOT_PARTITIONS`
+  and `image.usr_verity_partitions(signed, esp)`, with or without a verity signature partition and an ESP,
+  are reusable conventional layouts. `image.verity_partitions(data, signed)` returns the partition `data`
+  followed by its verity hash partition and, with `signed`, its verity signature partition. `data` needs
+  `verity = "data"` and its partition type as `verity_match_key`. A bootable disk needs system partitions. A partition label can't
+  contain `%`, because repart would expand it as a specifier from the build box rather than from the image.
+  `image.partition()` takes the algorithm in `compression` and its level in `compression_level`. A partition
+  is only compressed when compression is on (see "Compression").
 
 Optional attributes:
 
-- `bootable` (bool): Makes the disk boot. It defaults to whether `definitions` contain an ESP partition, and
-  `True` without one fails the build. A disk that does not boot refuses `initrd`, `profiles`, `splash`,
-  `cmdline`, `initrd_modules`, `secure_boot_key` and `sign_expected_pcr_key`.
+- `bootable` (bool): Makes the disk boot. It defaults to whether `definitions` contain an ESP partition;
+  `True` without one boots the kernel directly. A disk that does not boot refuses `initrd`, `profiles`,
+  `splash`, `cmdline`, `initrd_modules`, `secure_boot_key` and `sign_expected_pcr_key`. One that boots its
+  kernel directly takes only `initrd`, `cmdline` and `initrd_modules`.
 - `disk_seed` (string): Seeds stable partition UUIDs.
 - `verity_key` (target providing `image.SigningKeyInfo`): Signs the verity signature partition.
 - `secure_boot_key` (target providing `image.SigningKeyInfo`): Signs the UKIs and systemd-boot; see "Secure
@@ -664,12 +714,13 @@ Optional attributes:
   creating a partition of that filesystem. The disk hands each list to
   `systemd-repart` as `SYSTEMD_REPART_MKFS_OPTIONS_<FSTYPE>`. Naming a filesystem the disk never formats
   fails the build rather than going nowhere, and an option holding whitespace is refused because repart
-  splits the variable on it. This is where a disk's compression is really decided: an `image.partition()`'s
-  `compression` only picks the algorithm, so an erofs partition left at the defaults comes out
-  substantially larger than one built the way the extension rules build their own, which is
-  `["-zzstd,level=3", "-C524288", "-Efragments,ztailpacking,dedupe"]`. `["--invariant"]` for vfat makes an
-  ESP byte-stable across rebuilds, which `mkfs.fat` otherwise is not, because it stamps the volume label
-  entry with the wall clock even under `SOURCE_DATE_EPOCH`.
+  splits the variable on it. An erofs option that starts with `-z` is refused, because it would compress the
+  partitions with compression off too; set `compression` on the partition instead. When every erofs partition
+  of the disk is compressed, the disk gives `mkfs.erofs` the options `-C524288
+  -Efragments,ztailpacking,dedupe` first, which make the partitions substantially smaller. Options in
+  `mkfs_options` come after them and override them, for example `-E^fragments`. `["--invariant"]` for vfat
+  makes an ESP byte-stable across rebuilds, which `mkfs.fat` otherwise is not, because it stamps the volume
+  label entry with the wall clock even under `SOURCE_DATE_EPOCH`.
 - `strip_pkgdb` (bool, default `False`): Leaves the package database out of the system partitions, for a
   system that ships without its package manager and never resolves a package again. The logical image keeps
   it, so `[pkgdb]` still captures the database and `[sbom]` still reports every installed package rather than
@@ -782,11 +833,14 @@ an Amazon Machine Image of the raw disk is registered with, see [aws.md](aws.md)
 bootable-image provider: it returns `image.ImageInfo`, `image.DdiInfo`, `image.InitrdInfo`,
 `image.ImageSnapshotInfo`, `image.UkiInfo`, and `image.PublishedInfo` independently. A disk that does not
 boot has no `[uki]`, `[initrd]`, `[boot]` or `[ami]` subtargets, returns no `image.InitrdInfo` or
-`image.UkiInfo`, and publishes no UKI, kernel or initrd.
+`image.UkiInfo`, and publishes no UKI, kernel or initrd. One that boots its kernel directly has no `[uki]`,
+`[boot][uki]` or `[ami]`, returns `image.DirectBootInfo` instead of `image.UkiInfo`, and publishes its kernel
+command line instead of a UKI.
 
 `image.PublishedInfo` is what a target contributes to a release, keyed by the name it is published under:
-for a disk the raw image, the UKI, the kernel and the initrd, plus the partitions, and for an
-extension its DDI. Each rule names what it builds, so anything gathering a release reads those
+for a disk the raw image, the UKI (the command line, for one that boots its kernel directly), the kernel and
+the initrd, plus the partitions, and for an extension its DDI. Each rule names what it builds, so anything
+gathering a release reads those
 names instead of composing names of its own. Each name maps to an `image.PublishedFile`, which holds the
 artifact, its kind and its optional subkind. The provider's required `image` field names the image they
 belong to, and its optional `version` field gives the version of that image. The release's description
@@ -850,6 +904,8 @@ The `files` key maps each published name to an entry with these fields:
   - `partition` with the type its definition gives as its subkind, such as `usr`, `usr-verity`,
     `usr-verity-sig` or `root`.
   - `uki`, `kernel` and `initrd`, which have no subkind.
+  - `cmdline` is the kernel command line of a disk that boots its kernel directly, with the root hash of its
+    verity partitions, if it has any. It has no subkind.
   - `extension` with its classes as its subkind, `sysext`, `confext` or `sysext+confext`.
   - `portable`, which has no subkind.
   - `roothash` is the verity root hash file of an extension or a portable image and has no subkind.
@@ -914,11 +970,10 @@ A consumer can match on these fields rather than file names. The excerpt below a
 ```
 
 `image.DdiInfo` contains the optional `image.RootHashInfo` when verity is enabled. The completed
-`image.ImageInfo` includes the ESP layer, so another image can use the bootable image as its parent without
-relying on a generated
-helper label. The same `image.InitrdInfo`, containing its logical `image.ImageInfo` and derived
-`image.ImageArchiveInfo`, is the sole typed provider published by `[initrd]`. Merely carrying an artifact
-in a provider does not build it;
+`image.ImageInfo` includes the ESP layer, if the disk has one, so another image can use the bootable image as
+its parent without relying on a generated helper label. The same `image.InitrdInfo`, containing its logical
+`image.ImageInfo` and derived `image.ImageArchiveInfo`, is the sole typed provider published by `[initrd]`.
+Merely carrying an artifact in a provider does not build it;
 optional actions run only when a consumer uses the artifact or a user selects its subtarget.
 `[snapshot]` contains a UAPI.16 manifest and content blobs. `buck run` on it exports the snapshot as a
 directory that keeps modes, times, user extended attributes, symlinks and hardlinks.
@@ -943,12 +998,11 @@ image. It describes the terminal contents, including package-database removal. A
 verity partitions without a listing keeps the `[manifest]` of the logical image. `[pkgdb]` and `[sbom]`
 describe the installed package set.
 
-`[boot]` is what the disk boots, as files: the `bootable` rule run against the composition's own ESP, so a
-direct kernel boot or a publisher needs no second target pointing back at it. Its `[kernel]` and `[initrd]`
-come out of the selected UKI's PE sections, which is why `[boot][initrd]` and `[initrd]` differ: the latter
-is the initrd image this composition was given, while the former also carries the kernel modules the UKI
-adds for the kernel it selected. `[boot][uki]` is the single selected UKI, where `[uki]` is the directory of
-every UKI the image ships.
+`[boot]` is what the disk boots, as files, so a direct kernel boot or a publisher needs no second target
+pointing back at it. Its `[kernel]`, `[initrd]` and `[cmdline]` are what the UKI carries, which is why
+`[boot][initrd]` and `[initrd]` differ: the latter is the initrd image this composition was given, while
+the former also carries the kernel modules the UKI adds for the image's kernel. `[boot][uki]` is the UKI
+itself, where `[uki]` is the directory that holds it.
 
 The nested metadata describes the initrd, which resolves its own package closure and may therefore contain
 packages that the root filesystem does not install. Nothing scans the initrd once it is a cpio inside the
@@ -1051,7 +1105,7 @@ selected here.
 
 The default is `image.DEFAULT_INITRD_MODULES`, exported from `//image:defs.bzl`. It is a core set rather than
 every module the kernel package ships, because only the path to `/usr` has to work from the UKI: `/usr`
-keeps the complete set, the erofs partition compresses it, and the system loads any other module from
+keeps the complete set, and the system loads any other module from
 there once it has switched root. The core set covers the usual ways a machine reaches its root
 filesystem, meaning AHCI, NVMe, SCSI and USB storage, the virtio devices a VM is given, device-mapper
 including dm-verity, the filesystems these images use, and keyboard and console input so that a rescue
@@ -1150,7 +1204,7 @@ An image asks for that version with `version = "auto"`, or names its own base wi
 ```Starlark
 image.disk(
     name = "demo",
-    definitions = image.DEFAULT_SIGNED_USR_VERITY_PARTITIONS,
+    definitions = image.usr_verity_partitions(signed = True),
     version = "auto:1.4.2",
     ...
 )
@@ -1284,7 +1338,8 @@ vmspawn's `--linux` and `--initrd`, and take any file; a bootable disk's `[boot]
 `[boot][initrd]` are the ones its UKI carries. Unlike the UKI, a bare kernel brings no command line of its
 own, so `cmdline_file` names the file to read it from when the VM starts, usually the disk's
 `[boot][cmdline]`: it carries the root hash, which is only known once the image is built. `cmdline_extra`
-follows it.
+follows it. A disk without an ESP partition has nothing for the firmware to boot, so its own `[boot]` files
+are the defaults of all three, which it provides as `image.DirectBootInfo`.
 
 ```Starlark
 image.vm(
@@ -1296,12 +1351,19 @@ image.vm(
 )
 ```
 
-`coco` runs the guest as a confidential VM, vmspawn's `--coco=`, for instance `"sev-snp"` or `"tdx"`; vmspawn
-checks what that needs of the host and of the rest of the command line, such as a direct kernel boot for
-SEV-SNP. `vmspawn_args` passes any other vmspawn option. They follow everything tine passes, so one that
-vmspawn takes the last value of, such as `--console=` or `--tpm=`, overrides tine's. The only options tine
-always passes are `--image`, `--image-format`, `--ephemeral`, which keeps the guest from writing the build
-output, and the defaults `--console=native`, `--kvm=yes` and `--network-user-mode`.
+`coco` runs the guest as a confidential VM, vmspawn's `--coco=`, for instance `"sev-snp"` or `"tdx"`;
+vmspawn checks what that needs of the host and of the rest of the command line, such as a direct kernel
+boot for SEV-SNP. `vmspawn_args` passes any other vmspawn option. They follow everything tine passes, so
+they can override tine's for options whose last value wins, like `--console=` or `--tpm=`. `--bind=` and
+`--set-credential=` get appended to tine's instead; note that vmspawn refuses setting a credential name
+twice. The only options tine always passes are `--image`, `--image-format`, `--ephemeral`, which keeps
+the guest from writing the build output, `--tpm=`, and the default `--kvm=yes`; the runner adds the
+defaults `--console=native` and `--network-user-mode`.
+
+`--image` is a link named after the target, as vmspawn names the machine after the image's file name. So
+`machinectl --user list` shows `<target name>-<random suffix>`, and several VMs of one target can run at
+once. A disk's own file name grows with its version until vmspawn's socket paths, which contain the machine
+name, are too long for a unix socket. For the same reason the target name can have at most 31 characters.
 
 ```sh
 tine buck run //examples/image:boot-demo-vm.fedora
@@ -1309,6 +1371,11 @@ tine buck run //examples/image:boot-demo-vm.fedora
 
 The example image uses a tmpfs root with `mount.usr=dissect`; SELinux is disabled because the build does not
 yet produce filesystem labels. Ephemeral mode preserves the Buck disk artifact.
+
+A test harness that wants to start the VM by itself can take `image.VmInfo` from the `image.vm` target rather
+than running it, or the `[spec]` subtarget in a rule that takes no provider, such as a test's `env`. The
+provider's doc describes the spec and how a harness passes it to `systemd-vmspawn`. The spec includes the
+target's `vmspawn_args`, so these are options of the machine, not only of the interactive runner.
 
 ## Example targets
 
@@ -1449,7 +1516,9 @@ image.archive(
 ```
 
 `distribution.package_manager()` returns that package manager. To add repositories of your own, pass it as
-the `base` of a `package.manager()`, and pass the result as the image's `package_manager`.
+the `base` of a `package.manager()`, and pass the result as the image's `package_manager`. To add
+repositories to the package manager of every release, list them in `SETTINGS.package_manager` (see
+[Concepts](#concepts)).
 
 A package that builds for other releases, or needs more per release, declares its own table in its
 `PACKAGE` file. Each entry's `release` names a release of the catalog. `package_manager` defaults to the

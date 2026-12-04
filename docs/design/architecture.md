@@ -78,13 +78,16 @@ tine loads `releases.bzl` from every catalog. It lists the releases that images 
 
 The `settings` cell configures tine's own targets. Its `settings.bzl` defines one `SETTINGS` struct. The
 `tools_box` field of `SETTINGS` lists the packages and local repositories that the tools box installs in
-addition to its own. tine's `settings` cell is the `settings/` directory of the tine checkout. A project
-replaces it like the catalog, by declaring its own `settings` cell, and `bin/tine` writes the fallback cell
-in the same way. A project can therefore change the tools box without replacing tine's catalog.
+addition to its own. The `package_manager` field lists the repositories that the package manager of each
+release installs packages from in addition to the repositories of the release. tine's `settings` cell is the
+`settings/` directory of the tine checkout. A project replaces it like the catalog, by declaring its own
+`settings` cell, and `bin/tine` writes the fallback cell in the same way. A project can therefore change the
+tools box and the package managers without replacing tine's catalog.
 
 Starlark has no optional `load()`, and Buck fails on a missing file, symbol or struct field. tine therefore
-loads only `SETTINGS` from the cell and reads every field with `getattr()` and a default. A project's
-`settings.bzl` therefore only sets the fields it changes. It keeps loading when tine reads a new field.
+loads only `SETTINGS` from the cell. tine's targets read the settings from `tine//:settings.bzl`, which adds
+a default for every field that the cell leaves out. A project's settings cell therefore only sets the fields
+that it changes, and it works with a version of tine that reads more fields.
 
 Catalog targets use `<family>.<release>[.<component>].<role>` names. A rolling channel occupies the release
 segment like any other release. Singular `.repository` targets own remotes, plural `.repositories` targets
@@ -532,6 +535,13 @@ release it may operate on.
 A buildroot runs in the root box of its release. rpmbuild and the package manager run chrooted in the
 buildroot, so a buildroot action only needs Python and the package system outside of it. A buildroot doesn't
 depend on the tools box, so the tools box can contain packages that the project builds.
+
+`<family>.<release>.package-manager` installs packages from the repositories of the release and of
+`SETTINGS.package_manager`. A buildroot installs packages with
+`<family>.<release>.buildroot.package-manager`, which leaves out the repositories of
+`SETTINGS.package_manager`. A local repository in `SETTINGS.package_manager` can contain packages that the
+buildroot builds. If the buildroot installed packages from the repository, Buck would fail with a dependency
+cycle.
 
 A box runs on the build host. An image, a buildroot, a VM runner, a test and the AMI of a disk take their box
 as an ordinary dependency, so that the box takes their distribution. A box whose release follows the
@@ -1121,6 +1131,14 @@ its vendored crates.io dependencies are read-only. Cargo checks a git dependency
 in the scratch space, which is writable. The declared output directories are mounted writable in the scratch
 space.
 
+The work tree of an unmounted `git.fetch()` has no `.git`, so a build script that runs git in it finds no
+repository. With `git_repository`, the driver mounts such a tree with an overlay instead. The upper directory
+of the overlay contains a `.git` that makes the tree a linked worktree of the fetched repository. A read-only
+bind of the overlay over itself keeps the sources read-only. The vendored crates.io dependencies are in the
+project, and the project can contain the `.git` of the consuming repository. `GIT_CEILING_DIRECTORIES` stops
+the search for a repository at the project. The build script of a vendored crate therefore doesn't read the
+revision of the consuming repository, which is not an input of the build.
+
 Fetched or committed sources declare no build directory, and cargo keeps its build directory in scratch
 space: there is no edit cycle to speed up, and the large intermediate build artifacts are not uploaded to a
 shared cache.
@@ -1393,10 +1411,10 @@ locally backed in later solves. Unlike a static `local_repository`, only the pac
 pulls in are built; the universe target itself never forces a package build.
 
 Logical images and terminal outputs are separate rule families. Terminal rules merge the stack only when
-needed. The catalog of terminal rules (`image.snapshot`, `image.uki`, `image.bootable`,
-and `image.vm`) and the `image.archive`, `image.sysext`, `image.confext`, `image.extension`,
-`image.portable`, and `image.disk` composition rules are documented in
-[images.md](../user/images.md). All of them, with the operation helpers and conventional partition layouts,
+needed. The catalog of terminal rules (`image.snapshot`, `image.uki` and `image.vm`) and the
+`image.archive`, `image.sysext`, `image.confext`, `image.extension`, `image.portable`, and `image.disk`
+composition rules are documented in [images.md](../user/images.md).
+All of them, with the operation helpers and conventional partition layouts,
 are members of the `image` struct exported from `tine//image:defs.bzl`; that facade is the public API, and
 the modules behind it are implementation structure. Every public facade a consuming project loads from
 exports one namespace struct the same way: `box`, `cargo`, `go`, `git`, `package`, `package_system/rpm`,
@@ -1427,13 +1445,23 @@ Tar uses deterministic PAX archives and stores user xattrs using `SCHILY.xattr.u
 format has no general xattr representation. Tar/cpio entries are ordered and encode explicit hardlinks
 independently of content identity. Linux's initramfs unpacker [recreates hardlinked symlinks as separate
 symlinks][initramfs-symlinks]. Mtimes are clamped to the fixed assembly epoch. Tar retains nanoseconds; newc
-cpio uses whole seconds. The cpio reader/writer aligns regular-file payloads and uses `copy_file_range` when
-possible so large archives can share extents on reflink-capable filesystems. `compression = "zstd"`
-compresses the finished archive in the same action, so the uncompressed form never becomes a Buck artifact;
-zstd's multi-threaded output is byte-identical to its single-threaded output, so this stays reproducible. The
-initrd uses it, while the kernel-modules cpio that `uki.py` appends stays raw because the distribution
-already ships each module compressed; the kernel unpacks the concatenation as independently compressed
-segments.
+cpio uses whole seconds. The cpio writer starts the data of each regular file of 4 KiB or more of an image
+archive on a 4 KiB boundary and copies it with `copy_file_range`, and the tar writer does the same in an
+uncompressed archive. On btrfs or XFS, an uncompressed archive then shares its data blocks with the files of
+the image. The tar writer pads the pax headers before the file data with a `comment` record, which readers
+ignore. `compression = "zstd"` compresses the finished archive in the same action, so the uncompressed form
+never becomes a Buck artifact; zstd's multi-threaded output is byte-identical to its single-threaded output,
+so this stays reproducible. The initrd uses it when compression is on, while the kernel-modules cpio that
+`uki.py` appends stays raw because the distribution already ships each module compressed; the kernel unpacks
+the concatenation as independently compressed segments.
+
+Compression is on when `[tine] compression = true` is set. Every image rule's macro reads the setting into
+its `compression_enabled` attribute, so turning it on changes attributes and not the configuration, and the
+layers of the images stay cached.
+With compression off, the `compression` attributes of erofs partitions, extensions, initrds and archives have
+no effect, so a development build spends no time compressing and its uncompressed outputs share data blocks
+with the snapshot blobs. Each partition's seed derives from its raw definition and from the target label,
+release and architecture, so the switch doesn't change partition UUIDs.
 
 `declare_ddi()` in `ddi.bzl` deliberately distinguishes `definitions` from `partitions`. Definitions describe
 new partitions to populate directly from `image.ImageInfo`: repart reads a temporary root reconstructed
@@ -1463,10 +1491,10 @@ disk contains exactly the partition bytes whose hash was embedded in the UKI. Th
 as the disk's `roothash` subtarget. Signature partitions require an explicitly declared key and
 certificate.
 
-A bootable `image.disk()` composes:
+A bootable `image.disk()` with an ESP composes:
 
 ```text
-base initrd package image (zstd cpio)
+base initrd package image (cpio)
               ├──────┐
 root filesystem layer ──> identity layer ──> split /usr + verity ──> hash ──> versioned UKIs
                                 │                                               │
@@ -1477,6 +1505,9 @@ root filesystem layer ──> identity layer ──> split /usr + verity ──>
                                               │          └─> terminal views and supply-chain artifacts
                                               └─> ESP + system partitions ─> bootable-image result
 ```
+
+A bootable disk without an ESP writes its system partitions in one run and builds the UKI from their root
+hash, only to take its kernel, initrd and command line, which boot the kernel directly. It has no ESP layer.
 
 The identity layer stamps `IMAGE_ID` and `IMAGE_VERSION` into the image's os-release. It is a separate
 thin layer so that a per-commit version string invalidates only the version-embedding artifacts below it,
@@ -1499,7 +1530,8 @@ pointing to systemd and `/etc/initrd-release` pointing to `/etc/os-release`, ins
 never means restating what it already does, and `install_docs` and `install_langs` invert the defaults an OS
 image wants, since documentation and translations only cost an initrd boot memory. It generates before it
 prunes, so the hardware database it ships is compiled from the sources it then drops. The rule archives the
-image into the cpio itself, at the `compression` it declares, and returns both as `image.InitrdInfo`
+image into the cpio itself, at the `compression` it declares when compression is on, and returns both as
+`image.InitrdInfo`
 alongside the image's own providers. That cpio omits the package database from the paths the image's package
 system declares: nothing in an initrd resolves a dependency or verifies a package, and the kernel unpacks the
 whole cpio into tmpfs, so shipping it would only cost boot memory. The `[manifest]` view describes the cpio
@@ -1533,7 +1565,8 @@ directory into `EFI/Linux` and includes the operations returned by `image.ops.in
 create the ESP path, run the box's `bootctl` with its paths in the command environment, and remove the
 random seed. The final repart action creates the ESP while copying the previously split system partitions
 into the same disk. It splits nothing itself: the system partitions arrive already split, and nothing updates
-the ESP as a partition. The default system partition is a compressed EROFS `/usr` protected by
+the ESP as a partition. The default system partition is an EROFS `/usr`, compressed only when compression is
+on, protected by
 dm-verity; the generated `usrhash=` is embedded in every UKI. A caller places other files on the ESP, such
 as device trees or bootloader entries, with `image.ops.copy()` operations to `/boot` or `/efi` in `ops`. The
 system partitions leave out what `/boot` and `/efi` contain, so the files are only on the ESP, also with a
@@ -1568,7 +1601,7 @@ supply-chain metadata, and constituents are lazy subtargets:
 ├── [sbom]
 │   ├── [spdx]
 │   └── [cyclonedx]
-├── [initrd]                    # default output: zstd cpio
+├── [initrd]                    # default output: cpio
 │   ├── [manifest]
 │   ├── [pkgdb]
 │   └── [sbom]
@@ -1612,7 +1645,8 @@ archive or DDI. Each target returns `image.ImageInfo` alongside its terminal pro
 depend on generated `.layer`, `.pkgdb`, or `.sbom` labels. The standalone terminal rules share the same
 provider-oriented declaration functions.
 
-The disk, directory, package database, and SBOM derive from the same ESP layer. The initrd is a second
+The disk, directory, package database, and SBOM derive from the same layer, the ESP layer of a disk that
+has one. The initrd is a second
 logical image with its own package closure, declared and archived by its own target, so the composition
 republishes the package database and SBOM that image carries rather than deriving anything. The `[initrd]`
 subtarget exposes only the encompassing `image.InitrdInfo` as its typed contract, plus the image's metadata
@@ -1687,7 +1721,7 @@ Reproducibility is both a release property and a caching requirement. Current me
 - a fixed build host and frozen release-numbering macros;
 - parked package databases and scrubbed package-manager caches;
 - sorted transaction JSON, archive entries, source staging, and output collection;
-- target/configuration-derived partition UUID seeding and normalized archive metadata;
+- partition UUID seeding from the target label, release and architecture, and normalized archive metadata;
 - content-based paths for repository-owned package artifacts.
 
 These measures make action-cache reuse meaningful and prepare the graph for remote execution. The repository

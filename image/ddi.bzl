@@ -5,6 +5,8 @@
 
 load("//:specs.bzl", "specs")
 load("//box:defs.bzl", "box")
+load("//distribution:defs.bzl", "distribution")
+load("//platform:architecture.bzl", "architecture")
 load(
     ":image.bzl",
     "GPT_LABEL_LIMIT",
@@ -41,6 +43,7 @@ def partition(
     size_max: str | int | None = None,
     minimize: str | None = None,
     compression: str | None = None,
+    compression_level: str | int | None = None,
     verity: str | None = None,
     verity_match_key: str | None = None,
 ) -> Partition:
@@ -61,6 +64,8 @@ def partition(
         fail("partition: invalid verity value {!r}".format(verity))
     if (verity == None) != (verity_match_key == None):
         fail("partition: verity and verity_match_key must be specified together")
+    if compression == "none" and compression_level != None:
+        fail('partition: compression_level of a partition that compression = "none" keeps uncompressed')
     for copy in copy_files:
         if not copy:
             fail("partition: copy_files entries cannot be empty")
@@ -78,6 +83,7 @@ def partition(
         "size_max": size_max,
         "minimize": minimize,
         "compression": compression,
+        "compression_level": compression_level,
         "verity": verity,
         "verity_match_key": verity_match_key,
     }
@@ -128,24 +134,28 @@ def verity_partitions(data: Partition, signed: bool) -> list[Partition]:
         )
     return definitions
 
-# systemd-sysupdate matches A/B partitions by their exact label, so the labels of the default layouts
-# contain the image ID and version as placeholders. `disk()` fills them in from its image_id
-# and version attributes.
-def _usr_verity_partitions(signed: bool) -> list[Partition]:
+def usr_verity_partitions(signed: bool, esp: bool = True) -> list[Partition]:
+    """Return the conventional layout of a verity-protected usr partition and an ESP.
+
+    `signed` adds the verity signature partition. Without `esp`, a bootable disk boots its kernel
+    directly. systemd-sysupdate matches A/B partitions by their exact label, so the labels contain the
+    image ID and version as placeholders, which `disk()` fills in from its image_id and version
+    attributes.
+    """
+
+    # With compression off, the usr partition is uncompressed. mkfs.erofs then copies the data of the
+    # files with copy_file_range(), and on btrfs or XFS the partition shares the data blocks of the
+    # image's files.
     usr = partition(
         type = "usr",
         label = "{image_id}_{version}",
         filesystem = "erofs",
         copy_files = ["/usr:/"],
         minimize = "best",
-        compression = "zstd",
         verity = "data",
         verity_match_key = "usr",
     )
-    return verity_partitions(usr, signed) + [_ESP_PARTITION]
-
-DEFAULT_USR_VERITY_PARTITIONS = _usr_verity_partitions(signed = False)
-DEFAULT_SIGNED_USR_VERITY_PARTITIONS = _usr_verity_partitions(signed = True)
+    return verity_partitions(usr, signed) + ([_ESP_PARTITION] if esp else [])
 
 def format_partition_labels(definitions: list[Partition], image_id: str, version: str) -> list[Partition]:
     """Render {image_id} and {version} placeholders in partition labels."""
@@ -288,6 +298,8 @@ def declare_ddi(
     strip_pkgdb: bool = False,
     strip_paths: list[str] = [],
     mkfs_options: dict[str, list[str]] = {},
+    configuration: str,
+    compress: bool,
     basename: str = "image",
     identifier: str | None = None,
     extension: dict[str, typing.Any] | None = None,
@@ -303,7 +315,8 @@ def declare_ddi(
     what the partitions do not need but a sibling target reading the same layer still does.
     `extension` packages the tree as an extension (see extension.bzl). `operations` change the tree before
     repart reads it. The partitions leave out the contents of the directories in `exclude`.
-    `virtual_size` goes into the provider, see DdiInfo.
+    `virtual_size` goes into the provider, see DdiInfo. Without `compress`, the partitions are
+    uncompressed, whatever their definitions say.
     """
     image = declare_stripped(
         ctx,
@@ -335,6 +348,10 @@ def declare_ddi(
                         option,
                     )
                 )
+
+            # An erofs -z option would compress the partitions whether compression is on or off.
+            if filesystem == "erofs" and option.startswith("-z"):
+                fail("ddi: erofs mkfs option {!r} compresses; set compression on the partition instead".format(option))
 
     imported_partitions = []
     for info in imported:
@@ -395,12 +412,13 @@ def declare_ddi(
         # repart has no partition type for any architecture, so an `_any` DDI gets the build host's types.
         "architecture": None if systemd_arch == "_any" else systemd_arch,
         "basename": basename,
+        "compress": compress,
         "definitions": definition_specs,
         "exclude": exclude,
         "extension": extension,
         # The default seed derives from the identity, so changing "repart" here changes the partition
         # UUIDs of every target that declares no identifier.
-        "identity": "{}[{}]".format(ctx.label, identifier or "repart"),
+        "identity": "{}[{}] {}".format(ctx.label.raw_target(), identifier or "repart", configuration),
         "manifest": None,
         "mkfs_options": mkfs_options,
         "out": None,
@@ -485,8 +503,20 @@ def declare_ddi(
     )
     return DdiOutput(info = info, outputs = outputs, sub_targets = sub_targets)
 
+# The partition UUIDs derive from the target label, the release and the architecture of a build. A
+# constraint that doesn't change the image, such as one that a project adds for its own targets,
+# then doesn't change the UUIDs either.
+IDENTITY_ATTRS = {
+    "_identity_arch": attrs.string(default = architecture.configured()),
+    "_identity_release": attrs.string(default = distribution.release_name()),
+}
+
+def configuration_identity(release: str, arch: str) -> str:
+    """Return the release and architecture part of the identity that the partition UUIDs derive from."""
+    return "{}/{}".format(release, arch)
+
 # image.disk passes these attributes on to declare_ddi().
-DDI_ATTRS = {
+DDI_ATTRS = IDENTITY_ATTRS | {
     "definitions": attrs.list(attrs.string(), doc = "serialized partition definitions"),
     "mkfs_options": attrs.dict(
         attrs.string(),
@@ -530,6 +560,7 @@ def declare_disk_conversion(
     format: str,
     virtual_size: str | None,
     basename: str,
+    compress: bool,
 ) -> DiskConversionInfo:
     """Declare a disk format conversion from a resolved raw disk provider.
 
@@ -543,6 +574,7 @@ def declare_disk_conversion(
             ctx.actions,
             spec_path(format, "convert"),
             {
+                "compress": compress,
                 "format": format,
                 "input": disk.disk,
                 "out": out.as_output(),

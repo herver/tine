@@ -504,6 +504,42 @@ class TestLocalSettings(unittest.TestCase):
         )
         self.assertEqual(sorted(settings), ["buck2", "commands"])
 
+    def test_settings_in_config_dir(self) -> None:
+        # A project can keep tine.toml in tine/ instead of its root. tine.local.toml then has to be in tine/
+        # too. Write both files there, and a tine.local.toml in the root, and check that the settings come
+        # from tine/ only.
+        root = scratch(self)
+        (root / tine.CONFIG_DIR).mkdir()
+        (root / tine.CONFIG_DIR / tine.CONFIG).write_text(
+            '[buck2]\nrepository = "committed/buck2"\nrelease = "committed"\n'
+        )
+        (root / tine.CONFIG_DIR / tine.LOCAL_SETTINGS).write_text('[buck2]\nrelease = "local"\n')
+        (root / tine.LOCAL_SETTINGS).write_text('[buck2]\nrelease = "root"\n')
+        self.assertEqual(tine.config_path(root), root / tine.CONFIG_DIR / tine.CONFIG)
+        settings = tine.project_settings(root)
+        self.assertEqual(settings["buck2"], {"repository": "committed/buck2", "release": "local"})
+
+    def test_settings_in_root_and_config_dir(self) -> None:
+        # A project with a tine.toml in its root and another one in tine/ has no single configuration, so
+        # tine refuses to read either file.
+        root = scratch(self)
+        (root / tine.CONFIG_DIR).mkdir()
+        (root / tine.CONFIG).write_text("")
+        (root / tine.CONFIG_DIR / tine.CONFIG).write_text("")
+        with self.assertRaisesRegex(SystemExit, "remove one of them"):
+            tine.project_settings(root)
+
+    def test_settings_in_a_checkout_in_config_dir(self) -> None:
+        # A project can have its tine checkout in tine/. A tine.toml in there is a file of the checkout, not
+        # the project's configuration. Make tine/ a git checkout with a tine.toml and check that tine reads
+        # the tine.toml in the project root.
+        root = scratch(self)
+        (root / tine.CONFIG_DIR / ".git").mkdir(parents=True)
+        (root / tine.CONFIG_DIR / tine.CONFIG).write_text('[buck2]\nrelease = "checkout"\n')
+        (root / tine.CONFIG).write_text('[buck2]\nrelease = "project"\n')
+        self.assertEqual(tine.config_path(root), root / tine.CONFIG)
+        self.assertEqual(tine.project_settings(root)["buck2"], {"release": "project"})
+
     def test_unknown_section(self) -> None:
         root = scratch(self)
         (root / tine.LOCAL_SETTINGS).write_text("[invalid]\nkey = 1\n")
@@ -1149,6 +1185,84 @@ class TestGlibcLoader(unittest.TestCase):
         self.mapped(self.host)
         with self.assertRaisesRegex(SystemExit, "no file there to bind"):
             tine.glibc_loader()
+
+
+class TestCleanStaleOutputs(unittest.TestCase):
+    """tine cleans stale Buck outputs at most once a day, before a command that runs actions."""
+
+    NOW = 2_000_000_000.0
+    DAY = 24 * 60 * 60
+
+    @override
+    def setUp(self) -> None:
+        self.root = scratch(self)
+        # A Buck that records each argument vector it runs with, and exits with the status in `status`.
+        self.buck2 = self.root / "buck2"
+        self.buck2.write_text(
+            '#!/bin/sh\necho "$*" >>"$0.calls"\nexit "$(cat "$0.status" 2>/dev/null || echo 0)"\n'
+        )
+        self.buck2.chmod(0o755)
+        patched = unittest.mock.patch.dict(os.environ, {"BUCK2_BINARY": str(self.buck2)})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def calls(self) -> list[str]:
+        path = self.buck2.with_name("buck2.calls")
+        return path.read_text().splitlines() if path.exists() else []
+
+    def clean(self, isolation: str | None = None, now: float = NOW) -> str:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            tine.clean_stale_outputs(self.root, isolation, now)
+        return stderr.getvalue()
+
+    def stamp(self, isolation: str = tine.DEFAULT_ISOLATION) -> Path:
+        return self.root / f"{tine.CLEAN_STALE_STAMP}.{isolation}"
+
+    def test_first_command_cleans_and_records_it(self) -> None:
+        # Without a stamp, tine has never cleaned the isolation dir. It must delete what no command used
+        # within the age and record the time in a stamp.
+        self.clean()
+        self.assertEqual(self.calls(), [f"--no-buckd clean --no-event-log --stale {tine.CLEAN_STALE_AGE}s"])
+        self.assertEqual(self.stamp().stat().st_mtime, self.NOW)
+
+    def test_a_recent_cleaning_is_not_repeated(self) -> None:
+        # A cleaning less than a period ago must keep the next command from running another one.
+        self.clean()
+        self.clean(now=self.NOW + tine.CLEAN_STALE_PERIOD - 1)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_the_age_counts_from_the_last_cleaning(self) -> None:
+        # After a break of ten days, the cleaning must keep what the commands before the break used, so the
+        # age it passes grows by the time since the last cleaning.
+        self.clean()
+        later = self.NOW + 10 * self.DAY
+        self.clean(now=later)
+        self.assertEqual(
+            self.calls()[1],
+            f"--no-buckd clean --no-event-log --stale {tine.CLEAN_STALE_AGE + 10 * self.DAY}s",
+        )
+        self.assertEqual(self.stamp().stat().st_mtime, later)
+
+    def test_each_isolation_dir_is_cleaned_on_its_own(self) -> None:
+        # Every isolation dir has its own outputs, so a cleaning of the default one must not stand in for
+        # another, and the other's cleaning must name its isolation dir.
+        self.clean()
+        self.clean(isolation="other")
+        self.assertEqual(
+            self.calls()[1],
+            f"--no-buckd --isolation-dir other clean --no-event-log --stale {tine.CLEAN_STALE_AGE}s",
+        )
+        self.assertTrue(self.stamp("other").exists())
+
+    def test_a_failed_cleaning_is_reported_and_not_retried_at_once(self) -> None:
+        # A Buck that fails to clean must not fail the command that follows. tine reports the failure and
+        # tries again a period later rather than on every command.
+        self.buck2.with_name("buck2.status").write_text("1")
+        stderr = self.clean()
+        self.assertIn("cleaning stale Buck outputs failed", stderr)
+        self.clean(now=self.NOW + 1)
+        self.assertEqual(len(self.calls()), 1)
 
 
 class TestNamespaces(MountTestCase):
@@ -1947,8 +2061,16 @@ class TestBuckCommand(unittest.TestCase):
         execve: list[object] = []
         self.served: list[object] = []
         self.bound: list[object] = []
+        self.cleaned: list[str | None] = []
         with contextlib.ExitStack() as patches:
             patch = unittest.mock.patch.object
+            patches.enter_context(
+                patch(
+                    tine,
+                    "clean_stale_outputs",
+                    side_effect=lambda _root, isolation, _now: self.cleaned.append(isolation),
+                )
+            )
             patches.enter_context(
                 patch(tine, "bind_glibc_loader", side_effect=lambda: self.bound.append(len(self.served)))
             )
@@ -2213,6 +2335,16 @@ class TestBuckCommand(unittest.TestCase):
             self.assertTrue(execve)
             self.assertEqual(os.environ["HOME"], str(self.root / tine.HOME))
         self.assertTrue((self.root / tine.HOME).is_dir())
+
+    def test_only_a_command_that_runs_actions_cleans_stale_outputs(self) -> None:
+        # A build cleans the stale outputs of the isolation dir it runs in. A command that runs no actions,
+        # such as `targets` or completion, must not wait for a cleaning.
+        with self.running():
+            tine.buck_command(["build", "//x"])
+            tine.buck_command(["--isolation-dir", "other", "build", "//x"])
+            tine.buck_command(["targets", "//x"])
+            tine.buck_command(["complete", "--target=//x"])
+        self.assertEqual(self.cleaned, [None, "other"])
 
     def test_a_run_with_a_home_keeps_it(self) -> None:
         home = scratch(self, "tine-home.")
@@ -2679,6 +2811,21 @@ class TestInit(unittest.TestCase):
         self.assertEqual(self.init("tine")["buck2"]["materializations"], "all")
         self.assertTrue(settings.read_text().startswith(original))
         self.assertEqual(tine.project_settings(self.into)["buck2"], {"release": "pin"})
+
+    def test_init_keeps_a_config_in_config_dir(self) -> None:
+        # tine init reads a tine.toml in tine/ and doesn't write another one in the project root. Move the
+        # checkout to tine/tine, put the cell override in tine/tine.toml and check that the generated
+        # .buckconfig contains it.
+        checkout = self.into / tine.CONFIG_DIR / "tine"
+        self.checkout.rename(self.into / "checkout")
+        (self.into / tine.CONFIG_DIR).mkdir()
+        (self.into / "checkout").rename(checkout)
+        settings = self.into / tine.CONFIG_DIR / tine.CONFIG
+        original = '[buckconfig.cells]\nroot = "."\ntine = "tine/tine"\napp = "app"\n'
+        settings.write_text(original)
+        self.assertEqual(self.init("tine/tine")["cells"]["app"], "app")
+        self.assertEqual(settings.read_text(), original)
+        self.assertFalse((self.into / tine.CONFIG).exists())
 
     def test_init_keeps_existing_cell_overrides(self) -> None:
         settings = configure_cells(self.into, "tine")

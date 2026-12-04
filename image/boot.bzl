@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Amutable GmbH <https://amutable.com/>
 # SPDX-License-Identifier: MPL-2.0
 
-"""Unified kernel images, and the boot artifacts extracted from a completed logical image."""
+"""Unified kernel images, and the boot artifacts they carry."""
 
 load("//kmod:initrd_modules.toml", _INITRD_MODULES = "value")
 load("//platform:architecture.bzl", "architecture")
@@ -27,7 +27,13 @@ load(":sign.bzl", "SigningKeyInfo", "external_signing_execution", "merge_signing
 UkiInfo = provider(
     doc = "Unified kernel images built for one logical image.",
     fields = {
+        # The pieces for a direct kernel boot.
+        "cmdline": provider_field(Artifact),
+        "initrd": provider_field(Artifact),
+        "kernel": provider_field(Artifact),
         "modules": provider_field(Artifact),
+        # The UKI, which the directory `ukis` holds.
+        "uki": provider_field(Artifact),
         "ukis": provider_field(Artifact),
     },
 )
@@ -124,6 +130,9 @@ def declare_uki(
     out = declare_out(ctx, identifier, "ukis", dir = True)
     # Declared next to the UKIs, not inside them: that directory is copied onto the ESP whole.
     modules = declare_out(ctx, identifier, "modules.json")
+    kernel = declare_out(ctx, identifier, "vmlinuz")
+    initrd = declare_out(ctx, identifier, "initrd")
+    cmdline_file = declare_out(ctx, identifier, "cmdline")
     check_name("uki image_id", image_id, FILENAME_PATTERN)
     for key in ("ID", "TITLE"):
         if key in profile_fields:
@@ -139,9 +148,10 @@ def declare_uki(
             if profile["id"].lower() == "main":
                 fail("uki: the profile id main names the base profile")
     check_version("uki version", version)
-    for initrd in initrds:
-        if initrd.format != "cpio":
-            fail("uki: initrd must be a cpio archive, got {!r}".format(initrd.format))
+    name = "{}_{}_{}.efi".format(image_id, version, architecture.ARCHITECTURES[arch].systemd)
+    for archive in initrds:
+        if archive.format != "cpio":
+            fail("uki: initrd must be a cpio archive, got {!r}".format(archive.format))
 
     signing_access = merge_signing_access([secure_boot_key, sign_expected_pcr_key])
     cmd = terminal_image_command(
@@ -153,11 +163,14 @@ def declare_uki(
         image = image,
         spec = {
             "cmdline": cmdline,
+            "cmdline_file": cmdline_file.as_output(),
             "efi_arch": architecture.ARCHITECTURES[arch].efi,
-            "image_id": image_id,
+            "initrd": initrd.as_output(),
             "initrd_modules": initrd_modules,
             "initrds": [initrd.archive for initrd in initrds],
+            "kernel": kernel.as_output(),
             "modules_manifest": modules.as_output(),
+            "name": name,
             "out": out.as_output(),
             "profile_fields": profile_fields,
             "profiles": decoded_profiles,
@@ -170,12 +183,17 @@ def declare_uki(
             "secure_boot": signing_key_spec(secure_boot_key),
             "sign_expected_pcr": signing_key_spec(sign_expected_pcr_key),
             "splash": splash,
-            "systemd_arch": architecture.ARCHITECTURES[arch].systemd,
-            "version": version,
         },
     )
     ctx.actions.run(cmd, category = "uki", identifier = identifier or "uki", **external_signing_execution(signing_access))
-    return UkiInfo(modules = modules, ukis = out)
+    return UkiInfo(
+        cmdline = cmdline_file,
+        initrd = initrd,
+        kernel = kernel,
+        modules = modules,
+        uki = out.project(name),
+        ukis = out,
+    )
 
 def uki_subtargets(info: UkiInfo) -> dict[str, list[Provider]]:
     """The selection manifest, exposed wherever the UKIs themselves are."""
@@ -286,99 +304,30 @@ def uki(name: str, profiles: list[UkiProfile] = [], **kwargs) -> None:
     """
     _uki(name = name, profiles = encode_profiles(profiles), **kwargs)
 
-_ARTIFACTS = {
-    "cmdline": "cmdline",
-    "initrd": "initrd",
-    "kernel": "vmlinuz",
-    "uki": "image.efi",
-}
-
 BootArtifactsInfo = record(
     cmdline = Artifact,
     initrd = Artifact,
     kernel = Artifact,
-    uki = Artifact,
+    # None for a disk whose kernel boots directly, without its UKI.
+    uki = Artifact | None,
 )
 
-def declare_boot_artifacts(
-    ctx: AnalysisContext,
-    *,
-    tools: ImageToolsInfo,
-    image: ImageInfo,
-    identifier: str | None = None,
-) -> BootArtifactsInfo:
-    """Declare extraction of what a completed image boots: its kernel, initrd, command line and UKI.
-
-    The driver picks the newest kernel the image carries and reads the initrd, kernel and command line
-    out of the UKI's PE sections when it boots one, so the results are what a direct kernel boot needs.
-    """
-    selection = declare_out(ctx, identifier, "boot-artifacts.json")
-    select = terminal_image_command(
-        ctx,
-        driver = "boot",
-        exe = tools.boot,
-        identifier = identifier,
-        image = image,
-        spec = {"out": selection.as_output()},
-    )
-    ctx.actions.run(select, category = "boot_artifact_select", identifier = identifier)
-
-    artifacts = {}
-    for kind in sorted(_ARTIFACTS):
-        out = declare_out(ctx, identifier, _ARTIFACTS[kind])
-        extract = terminal_image_command(
-            ctx,
-            # The extracted artifacts are named after their kind, so the specs of one composition
-            # step are told apart by driver name; scoping them by kind would name a directory
-            # after a file already declared beside it.
-            driver = "artifacts-" + kind,
-            exe = tools.artifacts,
-            identifier = identifier,
-            image = image,
-            spec = {
-                "artifact": kind,
-                "manifest": selection,
-                "out": out.as_output(),
-            },
-        )
-        ctx.actions.run(extract, category = "boot_artifact_" + kind, identifier = identifier)
-        artifacts[kind] = out
-    return BootArtifactsInfo(
-        cmdline = artifacts["cmdline"],
-        initrd = artifacts["initrd"],
-        kernel = artifacts["kernel"],
-        uki = artifacts["uki"],
-    )
+DirectBootInfo = provider(
+    doc = "What a disk without an ESP boots: a kernel directly, with its initrd and command line.",
+    fields = {
+        "cmdline": provider_field(Artifact),
+        "initrd": provider_field(Artifact),
+        "kernel": provider_field(Artifact),
+    },
+)
 
 def boot_subtargets(artifacts: BootArtifactsInfo) -> dict[str, list[Provider]]:
-    """The extracted artifacts, exposed wherever the image they come from is."""
-    return {
-        # Only a UKI carries one, so like [uki] it extracts on demand and fails for a plain kernel.
+    """The boot artifacts, exposed wherever the image they come from is."""
+    sub_targets = {
         "cmdline": [DefaultInfo(default_output = artifacts.cmdline)],
         "initrd": [DefaultInfo(default_output = artifacts.initrd)],
         "kernel": [DefaultInfo(default_output = artifacts.kernel)],
-        "uki": [DefaultInfo(default_output = artifacts.uki)],
     }
-
-def _bootable_impl(ctx: AnalysisContext) -> list[Provider]:
-    artifacts = declare_boot_artifacts(ctx, tools = ctx.attrs._tools[ImageToolsInfo], image = ctx.attrs.image[ImageInfo])
-
-    # A UKI is not guaranteed to exist (kernels can ship as plain files), so the default
-    # outputs stay limited to the artifacts selection always yields; [uki] extracts on demand.
-    return [
-        DefaultInfo(
-            default_outputs = [artifacts.kernel, artifacts.initrd],
-            sub_targets = boot_subtargets(artifacts),
-        ),
-    ]
-
-bootable = rule(
-    impl = _bootable_impl,
-    attrs = {
-        "image": attrs.dep(
-            providers = [ImageInfo],
-            doc = "the completed logical image from which to select boot artifacts",
-        ),
-    }
-    | IMAGE_TOOLS_ATTR,
-)
+    if artifacts.uki != None:
+        sub_targets["uki"] = [DefaultInfo(default_output = artifacts.uki)]
+    return sub_targets

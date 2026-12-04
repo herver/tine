@@ -159,7 +159,7 @@ class TestImageWrites(unittest.TestCase):
             self._build(
                 [
                     ["copy", "source", "/copied"],
-                    ["run", ["command"], {}, True],
+                    ["run", ["command"], {}, True, []],
                     ["remove", "/**/*.pyc"],
                 ],
                 stored,
@@ -171,6 +171,57 @@ class TestImageWrites(unittest.TestCase):
             self.assertEqual((tree / "copied").read_text(encoding="utf-8"), "copied")
             self.assertFalse((tree / "cache.pyc").exists())
         self.assertTrue((self.project / "cache.pyc").exists())
+
+    def test_a_copied_layer_keeps_its_metadata(self) -> None:
+        # A copy whose source is the stores of a layer restores the tree of the layer at the
+        # destination. Capture a tree with a hardlink, a private mode and an extended attribute into
+        # two stores in the project, copy the stores into an image and check that the restored tree
+        # keeps the hardlink, the mode and the extended attribute. Then check that a copy into a
+        # directory that is not empty fails.
+        tree = self.scratch / "tree"
+        tree.mkdir()
+        (tree / "file").write_text("lower")
+        lower = self.project / "lower"
+        storage.capture(storage.Root(tree), lower, epoch=CAPTURE_EPOCH)
+        (tree / "private").write_text("upper")
+        (tree / "private").chmod(0o600)
+        os.link(tree / "private", tree / "linked")
+        os.setxattr(tree / "private", "user.test", b"value")
+        upper = self.project / "upper"
+        storage.capture(storage.Root(tree), upper, [str(lower)], epoch=CAPTURE_EPOCH)
+
+        self._build([["copy", ["lower", "upper"], "/usr/share/copied"]])
+
+        with storage.root(uapi16.Snapshot([self.out])) as restored:
+            copied = restored.path / "usr/share/copied"
+            self.assertEqual((copied / "file").read_text(), "lower")
+            self.assertEqual((copied / "private").read_text(), "upper")
+            self.assertEqual(stat.S_IMODE((copied / "private").stat().st_mode), 0o600)
+            self.assertTrue((copied / "private").samefile(copied / "linked"))
+            self.assertEqual(os.getxattr(copied / "private", "user.test"), b"value")
+
+        # The first copy creates files in /copied, so the second copy into /copied fails.
+        self.out = self.scratch / "again"
+        self.out.mkdir()
+        with self.assertRaisesRegex(SystemExit, "missing or empty directory"):
+            self._build([["copy", ["lower"], "/copied"], ["copy", ["upper"], "/copied"]])
+
+    def test_a_command_must_not_name_an_untracked_file_of_the_project(self) -> None:
+        # Buck only rebuilds an image when an input of the layer changes. A run argument that names a
+        # file of the project without being an input must fail the build. The project contains the
+        # file `source`. Check that a plain `source` argument fails, and that the same argument passes
+        # when the rule lists it as an input.
+        with mock.patch.object(layer, "_run") as command:
+            with self.assertRaisesRegex(SystemExit, "doesn't track it"):
+                self._build([["run", ["cat", "source"], {}, False, []]])
+            command.assert_not_called()
+
+            # Arguments that name no file of the project, such as a flag, an image path, a long
+            # shell snippet and a missing file, pass.
+            self._build(
+                [["run", ["cat", "-n", "/etc/os-release", "x" * 5000, "missing", "source"], {}, False, [5]]]
+            )
+            command.assert_called_once()
 
     def test_commands_see_inherited_metadata_and_can_override_it(self) -> None:
         # Capture before artifact copying, then check a command sees the original metadata and
@@ -195,7 +246,7 @@ class TestImageWrites(unittest.TestCase):
             os.utime(path, ns=(456, 456))
 
         with mock.patch.object(layer, "_run", side_effect=command):
-            self._build([["run", ["command"], {}, False]], copied)
+            self._build([["run", ["command"], {}, False, []]], copied)
         with storage.root(uapi16.Snapshot([copied, self.out])) as restored:
             tree = restored.path
             self.assertEqual(stat.S_IMODE((tree / "file").stat().st_mode), 0o600)
@@ -213,7 +264,7 @@ class TestImageWrites(unittest.TestCase):
 
         try:
             with mock.patch.object(layer, "_run", side_effect=command), self.assertRaises(OSError) as error:
-                self._build([["run", ["command"], {}, False]])
+                self._build([["run", ["command"], {}, False, []]])
             self.assertEqual(error.exception.errno, errno.EBUSY)
             self.assertFalse((self.out / uapi16.MANIFEST).exists())
         finally:
@@ -237,7 +288,7 @@ class TestImageWrites(unittest.TestCase):
             Path("/buildroot/linked").chmod(0o600)
 
         with mock.patch.object(layer, "_run", side_effect=command):
-            self._build([["run", ["command"], {}, False]], parent)
+            self._build([["run", ["command"], {}, False, []]], parent)
         with storage.root(uapi16.Snapshot([parent, self.out])) as restored:
             tree = restored.path
             self.assertTrue((tree / "file").samefile(tree / "linked"))

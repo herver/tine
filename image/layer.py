@@ -25,6 +25,7 @@ import finalize
 import installer
 import rootfs
 import storage
+import uapi16
 from isolation import AT_FDCWD, Bind, Close, open_directory
 
 
@@ -82,6 +83,24 @@ def _run(tag: str, raw_cmd: object, raw_env: object, cwd: str | None = None) -> 
         util.fail(f"image op `{tag} {cmd}` failed (rc={rc})")
 
 
+def _check_untracked(raw_cmd: object, raw_inputs: list[object]) -> None:
+    # The command runs in the project, so a relative argument can name a file of the project. Buck only
+    # rebuilds the image when an input changes, and a plain argument is not an input. Without this check,
+    # an edit of the file would leave the cached image unchanged.
+    if not isinstance(raw_cmd, list):
+        return
+    for index, arg in enumerate(raw_cmd):
+        if index in raw_inputs or not isinstance(arg, str) or not arg or arg.startswith("/"):
+            continue
+        if PurePosixPath(arg).parts[0] == "buck-out":
+            continue
+        if Path(arg).is_file():
+            util.fail(
+                f"image op argument {arg!r} names a file of the project, but Buck doesn't track it. "
+                "Pass it with image.ops.source() or $(location)."
+            )
+
+
 def _destination(value: str) -> Path:
     path = PurePosixPath(value)
     if not path.is_absolute() or ".." in path.parts:
@@ -135,6 +154,16 @@ def _copy(source: Path, destination: Path) -> None:
         if destination.is_dir() and not destination.is_symlink():
             util.fail(f"cannot replace directory {destination} with file {source}")
         _copy_file(source, destination)
+
+
+def _restore(stores: list[Path], destination: Path) -> None:
+    # storage.restore() overwrites an existing regular file and writes through an existing symlink.
+    # A copy into a destination with existing entries would therefore silently change files of the image.
+    if destination.is_symlink() or (
+        destination.exists() and (not destination.is_dir() or any(destination.iterdir()))
+    ):
+        util.fail(f"image copy of a layer needs a missing or empty directory at {destination}")
+    storage.restore(uapi16.Snapshot(stores), destination)
 
 
 def _merge_os_release(raw_fields: object) -> None:
@@ -315,7 +344,8 @@ def _install(install: LayerInstall, target: Path, scratch: Path) -> None:
 def _apply(value: object, target: Path) -> None:
     operation = _operation(value)
     match operation:
-        case ["run", raw_cmd, raw_env, bool(chroot)]:
+        case ["run", raw_cmd, raw_env, bool(chroot), list(raw_inputs)]:
+            _check_untracked(raw_cmd, raw_inputs)
             if not chroot:
                 _run("run", raw_cmd, raw_env)
             else:
@@ -327,6 +357,10 @@ def _apply(value: object, target: Path) -> None:
                 util.fail(f"image copy source must be a relative project path: {source!r}")
             with _project_chroot(target):
                 _copy(Path(PROJECT) / source, _destination(destination))
+        case ["copy", list(stores), str(destination)]:
+            # The rule passes the snapshot stores of an image layer instead of a single source.
+            with _project_chroot(target):
+                _restore([Path(PROJECT) / cast(str, store) for store in stores], _destination(destination))
         case ["os_release", raw_fields]:
             with rootfs.chroot(target):
                 _merge_os_release(raw_fields)

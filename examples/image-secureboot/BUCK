@@ -86,7 +86,7 @@ image.initrd(
 image.disk(
     name = "image",
     initrd = ":image.initrd",
-    definitions = image.DEFAULT_SIGNED_USR_VERITY_PARTITIONS,
+    definitions = image.usr_verity_partitions(signed = True),
     package_sets = ["bootable"],
     # The smoke checks run grep, which Arch's bootable package set does not install.
     packages = ["grep"],
@@ -108,17 +108,8 @@ image.disk(
     # This key signs the UKIs and systemd-boot, puts auto-enrollment files onto the ESP, and signs
     # the verity root hash. For a key that caches across workspaces, see image.pem_signing_key() under
     # "Secure Boot signing" in images.md.
-    # `compression = "zstd"` on the partition only picks the algorithm; these are what actually make
-    # the erofs small, and they are the same options image.sysext builds a DDI with. --invariant keeps
-    # the ESP byte-stable, which mkfs.fat is not by default.
-    mkfs_options = {
-        "erofs": [
-            "-zzstd,level=3",
-            "-C524288",
-            "-Efragments,ztailpacking,dedupe",
-        ],
-        "vfat": ["--invariant"],
-    },
+    # --invariant keeps the ESP byte-stable, which mkfs.fat is not by default.
+    mkfs_options = {"vfat": ["--invariant"]},
     secure_boot_key = _SIGNING,
     # A signed /usr is read-only and carries no package manager, so the database in it would only be
     # weight under verity. `:image[pkgdb]` still captures it from the image itself.
@@ -206,6 +197,8 @@ image.vm(
     # boot; VM then enforces Secure Boot.
     secure_boot = True,
     extensions = [":demo-ext"],
+    # for vm-spec-test
+    visibility = ["tine//examples/image:"],
 )
 
 # Boot smoke test: enrolls keys on first boot, settles under Secure Boot with a vTPM, then powers

@@ -19,14 +19,16 @@ load(
 )
 load(
     ":boot.bzl",
+    "BootArtifactsInfo",
+    "DirectBootInfo",
     "UKI_ATTRS",
     "UkiProfile",  # @unused Used as a type.
     "boot_subtargets",
-    "declare_boot_artifacts",
     "declare_uki",
     "encode_profiles",
     "uki_subtargets",
 )
+load(":compression.bzl", compression_switch = "enabled")
 load(
     ":ddi.bzl",
     "DDI_ATTRS",
@@ -34,6 +36,7 @@ load(
     "Partition",  # @unused Used as a type.
     "SIZE_PATTERN",
     "VIRTUAL_SIZE_FORMATS",
+    "configuration_identity",
     "declare_ddi",
     "declare_disk_conversion",
     "format_partition_labels",
@@ -144,7 +147,7 @@ def _initrd_image_impl(ctx: AnalysisContext) -> list[Provider]:
     cpio = declare_image_archive(
         ctx,
         tools = tools,
-        compression = ctx.attrs.compression,
+        compression = ctx.attrs.compression if ctx.attrs.compression_enabled else "none",
         format = "cpio",
         image = image,
         strip_pkgdb = ctx.attrs.strip_pkgdb,
@@ -156,10 +159,17 @@ def _initrd_image_impl(ctx: AnalysisContext) -> list[Provider]:
         image = image,
     )
 
+# The macros set this from `[tine] compression`. The `compression` attributes of a target only take
+# effect when it is set.
+_COMPRESSION_ENABLED_ATTRS = {
+    "compression_enabled": attrs.bool(default = False, doc = "set by the macro; whether `compression` takes effect"),
+}
+
 _initrd_image = rule(
     impl = _initrd_image_impl,
     supports_incoming_transition = True,
     attrs = IMAGE_ATTRS
+    | _COMPRESSION_ENABLED_ATTRS
     | {
         "compression": attrs.enum(COMPRESSIONS, default = "zstd"),
         # An initrd is small, short-lived, and read once, so the defaults an OS image wants are the
@@ -192,6 +202,7 @@ def initrd_image(
     """
     _initrd_image(
         name = name,
+        compression_enabled = compression_switch(),
         ops = flatten_operations(ops),
         package_manager = initial_package_manager(package_manager, None, distro),
         version = resolve_version("initrd_image {}".format(name), version),
@@ -229,7 +240,7 @@ def _archive_impl(ctx: AnalysisContext) -> list[Provider]:
     archive = declare_image_archive(
         ctx,
         tools = tools,
-        compression = ctx.attrs.compression,
+        compression = ctx.attrs.compression if ctx.attrs.compression_enabled else "none",
         format = ctx.attrs.format,
         image = image,
     )
@@ -243,7 +254,7 @@ def _archive_impl(ctx: AnalysisContext) -> list[Provider]:
 _archive = rule(
     impl = _archive_impl,
     supports_incoming_transition = True,
-    attrs = IMAGE_ATTRS | ARCHIVE_ATTRS | _ROOT_ATTRS,
+    attrs = IMAGE_ATTRS | ARCHIVE_ATTRS | _ROOT_ATTRS | _COMPRESSION_ENABLED_ATTRS,
 )
 
 def _extension_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -283,13 +294,17 @@ def _extension_impl(ctx: AnalysisContext) -> list[Provider]:
         scope = ctx.attrs.scope,
         seed = ctx.attrs.seed,
         verity_key = resolve_signing_key(ctx.attrs.verity_key),
+        compression = ctx.attrs.compression,
+        compression_level = ctx.attrs.compression_level,
+        configuration = configuration_identity(ctx.attrs._identity_release, ctx.attrs._identity_arch),
+        compress = ctx.attrs.compression_enabled,
         version = ctx.attrs.version,
     )
 
 _extension = rule(
     impl = _extension_impl,
     supports_incoming_transition = True,
-    attrs = IMAGE_ATTRS | EXTENSION_ATTRS | _ROOT_ATTRS,
+    attrs = IMAGE_ATTRS | EXTENSION_ATTRS | _ROOT_ATTRS | _COMPRESSION_ENABLED_ATTRS,
 )
 
 def _portable_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -315,18 +330,22 @@ def _portable_impl(ctx: AnalysisContext) -> list[Provider]:
         name = ctx.label.name,
         seed = ctx.attrs.seed,
         verity_key = resolve_signing_key(ctx.attrs.verity_key),
+        compression = ctx.attrs.compression,
+        compression_level = ctx.attrs.compression_level,
+        configuration = configuration_identity(ctx.attrs._identity_release, ctx.attrs._identity_arch),
+        compress = ctx.attrs.compression_enabled,
         version = ctx.attrs.version,
     )
 
 _portable = rule(
     impl = _portable_impl,
     supports_incoming_transition = True,
-    attrs = IMAGE_ATTRS | PORTABLE_ATTRS | _ROOT_ATTRS,
+    attrs = IMAGE_ATTRS | PORTABLE_ATTRS | _ROOT_ATTRS | _COMPRESSION_ENABLED_ATTRS,
 )
 
 def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
     tools = ctx.attrs._tools[ImageToolsInfo]
-    bootable = ctx.attrs._bootable
+    boot_mode = _BootMode(ctx.attrs._boot)
     image_id = check_name(
         "disk image_id",
         ctx.attrs.image_id or ctx.label.name,
@@ -335,7 +354,7 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
     # The version lands in partition labels and the UKI filename.
     version = check_name("disk version", ctx.attrs.version, VERSION_PATTERN)
 
-    secure_boot_key = resolve_signing_key(ctx.attrs.secure_boot_key) if bootable else None
+    secure_boot_key = resolve_signing_key(ctx.attrs.secure_boot_key) if boot_mode == _BootMode("uki") else None
 
     root = declare_image(
         ctx,
@@ -392,13 +411,13 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
     # and every split partition, which repart names after the image it writes them out of.
     basename = "{}_{}_{}".format(image_id, version, architecture.ARCHITECTURES[ctx.attrs.arch].systemd)
 
-    if bootable:
-        # The disk() macro makes a disk bootable only when its definitions contain an ESP partition.
+    initrd_info = ctx.attrs.initrd[InitrdInfo] if boot_mode != _BootMode("none") else None
+    if boot_mode == _BootMode("uki"):
+        # The disk() macro boots a disk through a UKI only when its definitions contain an ESP partition.
         system_definitions = [definition for definition in definitions if definition["type"] != "esp"]
         boot_definitions = [definition for definition in definitions if definition["type"] == "esp"]
         if not system_definitions:
             fail("disk: a bootable disk needs system partitions besides the ESP")
-        initrd_info = ctx.attrs.initrd[InitrdInfo]
 
         # The UKI contains the verity root hash of the system partitions, and the ESP contains the
         # UKI. repart therefore writes the system partitions first, and copies them into the disk
@@ -418,6 +437,8 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
             identifier = "system",
             image = identity,
             mkfs_options = ctx.attrs.mkfs_options,
+            configuration = configuration_identity(ctx.attrs._identity_release, ctx.attrs._identity_arch),
+            compress = ctx.attrs.compression_enabled,
             seed = ctx.attrs.disk_seed,
             split = True,
             strip_paths = ctx.attrs.strip_paths,
@@ -461,6 +482,8 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
             image = top,
             imported = [system.info],
             mkfs_options = ctx.attrs.mkfs_options,
+            configuration = configuration_identity(ctx.attrs._identity_release, ctx.attrs._identity_arch),
+            compress = ctx.attrs.compression_enabled,
             seed = ctx.attrs.disk_seed,
             virtual_size = ctx.attrs.virtual_size,
         )
@@ -468,34 +491,6 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
         # repart lists the files of the system partitions in the run that writes them. The disk
         # manifest therefore combines the manifests of both runs.
         manifests = system.info.manifests | composed.info.manifests
-
-        # What this disk boots, as files rather than as PE sections: a direct kernel boot needs the
-        # kernel and the initrd the UKI carries, and publishing needs the one UKI out of the set the
-        # image ships. Declared here so a caller does not have to point a second target at the ESP.
-        boot = declare_boot_artifacts(ctx, tools = tools, identifier = "boot", image = top)
-        boot_sub_targets = {
-            "boot": [
-                DefaultInfo(
-                    default_outputs = [boot.kernel, boot.initrd],
-                    sub_targets = boot_subtargets(boot),
-                ),
-            ],
-            "initrd": [
-                DefaultInfo(
-                    default_output = initrd_info.cpio.archive,
-                    sub_targets = published_metadata_subtargets(initrd_info.image, "{}.initrd".format(basename), version)
-                    | {"manifest": [DefaultInfo(default_output = initrd_info.cpio.manifest)]},
-                ),
-                initrd_info,
-            ],
-            "uki": [DefaultInfo(default_output = uki.ukis, sub_targets = uki_subtargets(uki)), uki],
-        }
-        boot_artifacts = {
-            "{}.efi".format(basename): PublishedFile(artifact = boot.uki, kind = "uki"),
-            "{}.initrd".format(basename): PublishedFile(artifact = boot.initrd, kind = "initrd"),
-            "{}.vmlinuz".format(basename): PublishedFile(artifact = boot.kernel, kind = "kernel"),
-        }
-        boot_providers = [initrd_info, uki]
     else:
         top = identity
         composed = declare_ddi(
@@ -507,6 +502,8 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
             identifier = "disk",
             image = top,
             mkfs_options = ctx.attrs.mkfs_options,
+            configuration = configuration_identity(ctx.attrs._identity_release, ctx.attrs._identity_arch),
+            compress = ctx.attrs.compression_enabled,
             seed = ctx.attrs.disk_seed,
             split = True,
             strip_paths = ctx.attrs.strip_paths,
@@ -515,9 +512,68 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
             virtual_size = ctx.attrs.virtual_size,
         )
         manifests = composed.info.manifests
-        boot_sub_targets = {}
-        boot_artifacts = {}
-        boot_providers = []
+        uki = None
+        if boot_mode == _BootMode("direct"):
+            # Nothing boots this UKI. It holds the boot files of the kernel, which boots directly.
+            uki = declare_uki(
+                ctx,
+                tools = tools,
+                arch = ctx.attrs.arch,
+                cmdline = ctx.attrs.cmdline,
+                identifier = "uki",
+                image = identity,
+                image_id = image_id,
+                initrd_modules = ctx.attrs.initrd_modules,
+                initrds = [initrd_info.cpio],
+                profiles = [],
+                profile_fields = {},
+                root_hash = composed.info.root_hash,
+                version = version,
+            )
+
+    boot_sub_targets = {}
+    boot_artifacts = {}
+    boot_providers = []
+    if uki != None:
+        # What this disk boots, as files rather than as PE sections: a direct kernel boot needs the
+        # kernel, initrd and command line the UKI carries. Only a disk that boots its UKI exposes and
+        # publishes it; for a direct kernel boot, it is a means of building those files.
+        boot = BootArtifactsInfo(
+            cmdline = uki.cmdline,
+            initrd = uki.initrd,
+            kernel = uki.kernel,
+            uki = uki.uki if boot_mode == _BootMode("uki") else None,
+        )
+        boot_sub_targets = {
+            "boot": [
+                DefaultInfo(
+                    default_outputs = [boot.kernel, boot.initrd, boot.cmdline],
+                    sub_targets = boot_subtargets(boot),
+                ),
+            ],
+            "initrd": [
+                DefaultInfo(
+                    default_output = initrd_info.cpio.archive,
+                    sub_targets = published_metadata_subtargets(initrd_info.image, "{}.initrd".format(basename), version)
+                    | {"manifest": [DefaultInfo(default_output = initrd_info.cpio.manifest)]},
+                ),
+                initrd_info,
+            ],
+        }
+        boot_artifacts = {
+            "{}.initrd".format(basename): PublishedFile(artifact = boot.initrd, kind = "initrd"),
+            "{}.vmlinuz".format(basename): PublishedFile(artifact = boot.kernel, kind = "kernel"),
+        }
+        boot_providers = [initrd_info]
+        if boot_mode == _BootMode("uki"):
+            boot_sub_targets["uki"] = [DefaultInfo(default_output = uki.ukis, sub_targets = uki_subtargets(uki)), uki]
+            boot_artifacts["{}.efi".format(basename)] = PublishedFile(artifact = boot.uki, kind = "uki")
+            boot_providers.append(uki)
+        else:
+            # The published kernel boots with this command line, which holds the root hash, rather than
+            # through the UKI.
+            boot_artifacts["{}.cmdline".format(basename)] = PublishedFile(artifact = boot.cmdline, kind = "cmdline")
+            boot_providers.append(DirectBootInfo(cmdline = boot.cmdline, initrd = boot.initrd, kernel = boot.kernel))
 
     raw = composed.info.disk
     snapshot = declare_image_snapshot(ctx, tools = tools, identifier = "snapshot", image = top)
@@ -532,6 +588,7 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
             box_dep = top.box,
             format = format,
             virtual_size = ctx.attrs.virtual_size if format in VIRTUAL_SIZE_FORMATS else None,
+            compress = ctx.attrs.compression_enabled,
         )
         for format in DISK_FORMATS
     ]
@@ -540,7 +597,9 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
     sub_targets.update(manifest_sub_targets(manifests))
     sub_targets.update(boot_sub_targets)
     sub_targets["snapshot"] = image_snapshot_providers(tools, snapshot)
-    if bootable:
+
+    # EC2 boots an instance through the firmware, which needs the ESP.
+    if boot_mode == _BootMode("uki"):
         sub_targets["ami"] = declare_ami(
             ctx.actions,
             arch = ctx.attrs.arch,
@@ -571,7 +630,8 @@ def _disk_impl(ctx: AnalysisContext) -> list[Provider]:
         ]
 
     # An update carries the partitions and the UKI; the disk itself is the installation medium, and
-    # the kernel and initrd are what boots one without a boot loader. The ESP is none of those: what
+    # the kernel and initrd are what boots one without a boot loader, with the command line where
+    # nothing else carries it. The ESP is none of those: what
     # it holds arrives as transfers of its own, so it is left out rather than published as a
     # partition nothing ever writes back. The listings join them: one per partition, naming what
     # that partition puts on a machine and nothing the image happens to hold besides, and one for
@@ -601,6 +661,7 @@ _DISK_ATTRS = (
     IMAGE_ATTRS
     | DDI_ATTRS
     | _ROOT_ATTRS
+    | _COMPRESSION_ENABLED_ATTRS
     | {
         "arch": UKI_ATTRS["arch"],
         "disk_seed": attrs.option(attrs.string(), default = None),
@@ -613,34 +674,41 @@ _DISK_ATTRS = (
     }
 )
 
-# Only a bootable disk has the attributes in _BOOTABLE_ATTRS. Buck refuses them on a disk that
-# doesn't boot.
-_BOOTABLE_ATTRS = (
-    UKI_ATTRS
-    | {
-        "cmdline": attrs.list(
-            attrs.string(),
-            default = ["root=tmpfs", "mount.usr=dissect", "rw"],
-        ),
-        "initrd": attrs.dep(
-            providers = [InitrdInfo],
-            doc = "the initrd to boot; the declaration macro declares a conventional one when given none",
-        ),
-        "_ami_box": attrs.dep(providers = [box.Info], default = "tine//tools:aws.box"),
-    }
-    | AMI_IMPORT_ATTR
-)
+# Only a bootable disk has the attributes in _KERNEL_ATTRS, and only one with an ESP those in
+# _BOOTABLE_ATTRS. Buck refuses them on any other disk.
+_KERNEL_ATTRS = {
+    "cmdline": attrs.list(
+        attrs.string(),
+        default = ["root=tmpfs", "mount.usr=dissect", "rw"],
+    ),
+    "initrd": attrs.dep(
+        providers = [InitrdInfo],
+        doc = "the initrd to boot; the declaration macro declares a conventional one when given none",
+    ),
+    "initrd_modules": UKI_ATTRS["initrd_modules"],
+}
+
+_BOOTABLE_ATTRS = UKI_ATTRS | _KERNEL_ATTRS | {"_ami_box": attrs.dep(providers = [box.Info], default = "tine//tools:aws.box")} | AMI_IMPORT_ATTR
+
+# How a disk boots: not at all, through a UKI on its ESP, or its kernel directly.
+_BootMode = enum("none", "uki", "direct")
 
 _disk = rule(
     impl = _disk_impl,
     supports_incoming_transition = True,
-    attrs = _DISK_ATTRS | {"_bootable": attrs.bool(default = False)},
+    attrs = _DISK_ATTRS | {"_boot": attrs.enum(_BootMode.values(), default = "none")},
 )
 
 _bootable_disk = rule(
     impl = _disk_impl,
     supports_incoming_transition = True,
-    attrs = _DISK_ATTRS | _BOOTABLE_ATTRS | {"_bootable": attrs.bool(default = True)},
+    attrs = _DISK_ATTRS | _BOOTABLE_ATTRS | {"_boot": attrs.enum(_BootMode.values(), default = "uki")},
+)
+
+_direct_disk = rule(
+    impl = _disk_impl,
+    supports_incoming_transition = True,
+    attrs = _DISK_ATTRS | _KERNEL_ATTRS | {"_boot": attrs.enum(_BootMode.values(), default = "direct")},
 )
 
 def archive(
@@ -657,6 +725,7 @@ def archive(
     """Build one logical image from operations and emit it as an archive."""
     _archive(
         name = name,
+        compression_enabled = compression_switch(),
         ops = flatten_operations(ops),
         package_manager = initial_package_manager(package_manager, parent, distro),
         parent = parent,
@@ -682,6 +751,7 @@ def extension(
     """
     _extension(
         name = name,
+        compression_enabled = compression_switch(),
         ops = flatten_operations(ops),
         package_manager = initial_package_manager(package_manager, parent, distro),
         parent = parent,
@@ -711,6 +781,7 @@ def portable(
     """Build one logical image from operations and package it as a portable service DDI."""
     _portable(
         name = name,
+        compression_enabled = compression_switch(),
         ops = flatten_operations(ops),
         package_manager = initial_package_manager(package_manager, parent, distro),
         parent = parent,
@@ -724,6 +795,10 @@ def disk(
     bootable: bool | None = None,
     ops: list[LayerOperationTree] = [],
     profiles: list[UkiProfile] = [],
+    profile_fields: dict[str, str] | None = None,
+    secure_boot_key: str | Select | None = None,
+    sign_expected_pcr_key: str | Select | None = None,
+    splash: str | Select | None = None,
     initrd: str | Select | None = None,
     package_manager: str | Select | None = None,
     parent: str | Select | None = None,
@@ -736,17 +811,27 @@ def disk(
 ) -> None:
     """Compose partitions into a disk, which boots when `bootable` is set.
 
-    `bootable` defaults to whether `definitions` contain an ESP partition. Without `initrd`, a
-    bootable disk declares a conventional `initrd_image()` as `<name>.initrd`. A bootable disk with
-    `parent` must be given an `initrd`, because the conventional initrd needs a package manager.
+    `bootable` defaults to whether `definitions` contain an ESP partition. A bootable disk without
+    one boots its kernel directly. Without `initrd`, a bootable disk declares a conventional
+    `initrd_image()` as `<name>.initrd`. A bootable disk with `parent` must be given an `initrd`,
+    because the conventional initrd needs a package manager.
     """
     esp = [definition for definition in definitions if definition["type"] == "esp"]
     if bootable == None:
         bootable = bool(esp)
-    elif bootable and not esp:
-        fail("disk {}: a bootable disk needs an ESP partition in definitions".format(name))
-    if not bootable and (profiles or initrd != None):
-        fail("disk {}: profiles and initrd apply only to a bootable disk".format(name))
+    if not bootable and initrd != None:
+        fail("disk {}: initrd applies only to a bootable disk".format(name))
+    if not (bootable and esp):
+        uki_attrs = {
+            "profile_fields": profile_fields,
+            "profiles": profiles or None,
+            "secure_boot_key": secure_boot_key,
+            "sign_expected_pcr_key": sign_expected_pcr_key,
+            "splash": splash,
+        }
+        given = [attr for attr, value in uki_attrs.items() if value != None]
+        if given:
+            fail("disk {}: {} apply only to a disk that boots a UKI from its ESP".format(name, ", ".join(given)))
 
     # Resolved once, against the labels this disk renders, and passed on: the initrd below carries
     # the version of the disk it boots rather than one rendered against its own empty budget.
@@ -759,6 +844,7 @@ def disk(
     package_manager = initial_package_manager(package_manager, parent, distro)
     common = dict(
         name = name,
+        compression_enabled = compression_switch(),
         image_id = image_id,
         # The rule renders label placeholders from its own identity during analysis.
         definitions = [json.encode(definition) for definition in definitions],
@@ -788,4 +874,15 @@ def disk(
             # otherwise the leaf pulling it in decides, exactly as a parent chain does.
             distro = distro,
         )
-    _bootable_disk(initrd = initrd, profiles = encode_profiles(profiles), **common)
+    if esp:
+        _bootable_disk(
+            initrd = initrd,
+            profile_fields = profile_fields,
+            profiles = encode_profiles(profiles),
+            secure_boot_key = secure_boot_key,
+            sign_expected_pcr_key = sign_expected_pcr_key,
+            splash = splash,
+            **common,
+        )
+    else:
+        _direct_disk(initrd = initrd, **common)

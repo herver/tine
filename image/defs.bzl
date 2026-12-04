@@ -15,7 +15,7 @@ load(
     "ImageSnapshotInfo",
     "image_snapshot",
 )
-load(":boot.bzl", "UkiInfo", "bootable", "uki", "uki_profile")
+load(":boot.bzl", "DirectBootInfo", "UkiInfo", "uki", "uki_profile")
 load(
     ":compose.bzl",
     "InitrdInfo",
@@ -30,13 +30,13 @@ load(
 load(
     ":ddi.bzl",
     "DEFAULT_ROOT_PARTITIONS",
-    "DEFAULT_SIGNED_USR_VERITY_PARTITIONS",
-    "DEFAULT_USR_VERITY_PARTITIONS",
     "DISK_FORMATS",
     "DdiInfo",
     "DiskConversionInfo",
     "RootHashInfo",
     "partition",
+    "usr_verity_partitions",
+    "verity_partitions",
 )
 load(":extension.bzl", "ExtensionInfo")
 load(
@@ -60,7 +60,7 @@ load(
 )
 load(":substitute.bzl", "substitute")
 load(":version.bzl", "resolve_version")
-load(":vm.bzl", "image_vm")
+load(":vm.bzl", "VmInfo", "image_vm")
 
 image = struct(
     # Logical images and the operations that build them.
@@ -71,7 +71,6 @@ image = struct(
     uki = uki,
     uki_profile = uki_profile,
     resolve_version = resolve_version,
-    bootable = bootable,
     partition = partition,
     vm = image_vm,
     derived_signing_key = derived_signing_key,
@@ -96,8 +95,8 @@ image = struct(
     DEFAULT_INITRD_MODULES = _INITRD_MODULES["patterns"],
     # Conventional partition layouts.
     DEFAULT_ROOT_PARTITIONS = DEFAULT_ROOT_PARTITIONS,
-    DEFAULT_USR_VERITY_PARTITIONS = DEFAULT_USR_VERITY_PARTITIONS,
-    DEFAULT_SIGNED_USR_VERITY_PARTITIONS = DEFAULT_SIGNED_USR_VERITY_PARTITIONS,
+    usr_verity_partitions = usr_verity_partitions,
+    verity_partitions = verity_partitions,
     COMPRESSIONS = COMPRESSIONS,
     DISK_FORMATS = DISK_FORMATS,
     # Providers.
@@ -108,11 +107,13 @@ image = struct(
     ImageSnapshotInfo = ImageSnapshotInfo,
     ExtensionInfo = ExtensionInfo,
     UkiInfo = UkiInfo,
+    DirectBootInfo = DirectBootInfo,
     DdiInfo = DdiInfo,
     RootHashInfo = RootHashInfo,
     DiskConversionInfo = DiskConversionInfo,
     InitrdInfo = InitrdInfo,
     PublishedInfo = PublishedInfo,
+    VmInfo = VmInfo,
     # The record PublishedInfo keys by published name.
     PublishedFile = PublishedFile,
 )

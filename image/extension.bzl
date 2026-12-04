@@ -6,6 +6,7 @@
 load("//platform:architecture.bzl", "architecture")
 load(
     ":ddi.bzl",
+    "IDENTITY_ATTRS",
     "declare_ddi",
     "partition",
     "verity_partitions",
@@ -78,9 +79,7 @@ EXTENSION_SCOPES = ["system", "initrd", "portable"]
 # refuses "+".
 _NAME_PATTERN = "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"
 
-# erofs dedup keys off the filesystem UUID, so combined with a stable seed these keep the DDI
-# reproducible.
-_MKFS_OPTIONS = {"erofs": ["--quiet", "-zzstd,level=3", "-C524288", "-Efragments,ztailpacking,dedupe"]}
+_MKFS_OPTIONS = {"erofs": ["--quiet"]}
 
 def ddi_names(what: str, name: str, version: str, arch: str) -> (str, str):
     """Return the name a DDI is published under, and the architecture its release file names.
@@ -118,6 +117,10 @@ def _declare_preset(
     copy_files: list[str],
     seed: str | None,
     verity_key: SigningKeyInfo | None,
+    compression: str | None,
+    compression_level: str | None,
+    configuration: str,
+    compress: bool,
     extension: dict[str, typing.Any] | None = None,
     operations: list[LayerOperation] = [],
     extra: list[Provider] = [],
@@ -131,11 +134,15 @@ def _declare_preset(
     """
     # The partitions match the definitions systemd-repart --make-ddi uses, so that a DDI does not
     # depend on the systemd version of the box that builds it.
+    # With compression off, the DDI is uncompressed. mkfs.erofs then copies the data of the files with
+    # copy_file_range(), and on btrfs or XFS the DDI shares the data blocks of the image's files.
     root = partition(
         type = "root",
         filesystem = "erofs",
         copy_files = copy_files,
         minimize = "best",
+        compression = compression,
+        compression_level = compression_level,
         verity = "data",
         verity_match_key = "root",
     )
@@ -147,6 +154,8 @@ def _declare_preset(
         definitions = verity_partitions(root, signed = verity_key != None),
         basename = filename,
         mkfs_options = _MKFS_OPTIONS,
+        configuration = configuration,
+        compress = compress,
         seed = seed,
         # A merged extension must not replace the host's package database.
         strip_pkgdb = extension != None,
@@ -181,10 +190,14 @@ def declare_extension(
     scope: list[str],
     arch: str,
     version: str,
+    configuration: str,
     parent: ImageInfo | None = None,
     release: dict[str, str] = {},
     seed: str | None = None,
     verity_key: SigningKeyInfo | None = None,
+    compression: str | None,
+    compression_level: str | None,
+    compress: bool,
 ) -> list[Provider]:
     """Declare an extension DDI with one extension-release file per class.
 
@@ -249,8 +262,12 @@ def declare_extension(
         copy_files = copy_files,
         seed = seed,
         verity_key = verity_key,
+        compression = compression,
+        compression_level = compression_level,
+        configuration = configuration,
+        compress = compress,
         extension = {
-            "identity": str(ctx.label),
+            "identity": "{} {}".format(ctx.label.raw_target(), configuration),
             "name": name,
             "parent": layers,
             "releases": [release["path"] for release in releases],
@@ -278,8 +295,12 @@ def declare_portable(
     name: str,
     arch: str,
     version: str,
+    configuration: str,
     seed: str | None = None,
     verity_key: SigningKeyInfo | None = None,
+    compression: str | None,
+    compression_level: str | None,
+    compress: bool,
 ) -> list[Provider]:
     """Declare a portable service DDI that contains the whole tree of `image`."""
     basename, systemd_arch = ddi_names("portable", name, version, arch)
@@ -298,15 +319,29 @@ def declare_portable(
         copy_files = ["/"],
         seed = seed,
         verity_key = verity_key,
+        compression = compression,
+        compression_level = compression_level,
+        configuration = configuration,
+        compress = compress,
         extra = [PortableInfo()],
     )
 
-_COMMON_ATTRS = {
+_COMMON_ATTRS = IDENTITY_ATTRS | {
     "arch": attrs.enum(
         architecture.ARCHITECTURES.keys() + ["_any"],
         default = architecture.configured(),
         doc = "architecture the image runs on, in its name and the ARCHITECTURE of an extension, "
         + "\"_any\" publishes the DDI as '..._all' and sets ARCHITECTURE=_any",
+    ),
+    "compression": attrs.option(
+        attrs.string(),
+        default = None,
+        doc = 'algorithm that mkfs.erofs compresses the root partition with when compression is on, zstd if unset; "none" keeps it uncompressed',
+    ),
+    "compression_level": attrs.option(
+        attrs.string(),
+        default = None,
+        doc = "level of `compression` when compression is on, 3 if neither is set",
     ),
     "seed": attrs.option(
         attrs.string(),
