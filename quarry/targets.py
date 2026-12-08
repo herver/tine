@@ -32,6 +32,9 @@ _SBOM_TYPES = {
     "cyclonedx": "application/vnd.cyclonedx+json",
 }
 
+# A certificate is published as PEM, for which RFC 8555 registered this type.
+_CERTIFICATE_TYPE = "application/pem-certificate-chain"
+
 
 class Entry(TypedDict):
     """One file of the release's description, see docs/user/images.md."""
@@ -91,6 +94,8 @@ def supplement_type(entry: Entry) -> dict[str, str]:
         return {"type": _SBOM_TYPES[subkind]}
     if entry["kind"] == "pkgdb":
         return {"type": "application/vnd.amutable.pkgdb"}
+    if entry["kind"] == "certificate":
+        return {"type": _CERTIFICATE_TYPE}
     return {}
 
 
@@ -103,11 +108,17 @@ def _scans(files: dict[str, Entry], image: str) -> list[str]:
     return _of_image(files, image, lambda e: e["kind"] in ("sbom", "pkgdb"))
 
 
+def _verity_certificates(files: dict[str, Entry], image: str) -> list[str]:
+    """Return the certificate that verifies the verity signature of `image`."""
+    return _of_image(files, image, lambda e: e["kind"] == "certificate" and e.get("subkind") == "verity")
+
+
 def supplements(name: str, files: dict[str, Entry]) -> list[str]:
     """Return what is fetched alongside `name`, based on the description's roles.
 
     A UKI brings its usr partition and the initrd's listings. The usr partition brings its verity
-    partitions and its own listings. An extension or a portable image brings its listings.
+    partitions, the certificate of their signature and its own listings. An extension or a portable
+    image brings the certificate of its verity signature and its listings.
     """
     entry = files[name]
     image = entry["image"]
@@ -115,20 +126,17 @@ def supplements(name: str, files: dict[str, Entry]) -> list[str]:
         return _of_image(files, image, lambda e: _partition(e) == "usr") + _scans(files, image + ".initrd")
     if _partition(entry) == "usr":
         verity = _of_image(files, image, lambda e: (_partition(e) or "").startswith("usr-"))
-        return verity + _scans(files, image)
+        return verity + _verity_certificates(files, image) + _scans(files, image)
     if _is_ddi(entry):
-        return _scans(files, image)
+        return _verity_certificates(files, image) + _scans(files, image)
     return []
 
 
-def custom_marks(files: dict[str, Entry]) -> dict[str, Any]:
-    """Return the `custom` object of every published target.
-
-    The version mark is hardhat's (--custom-version).
-    """
+def custom_marks(files: dict[str, Entry], versions: dict[str, str]) -> dict[str, Any]:
+    """Return the `custom` object of every published target. `versions` holds the version of each file."""
     custom: dict[str, Any] = {}
     for name, entry in sorted(files.items()):
-        quarry: dict[str, Any] = {}
+        quarry: dict[str, Any] = {"version": versions[name]}
         if is_update(entry, files):
             quarry["update"] = True
         supp = supplements(name, files)
@@ -136,8 +144,7 @@ def custom_marks(files: dict[str, Entry]) -> dict[str, Any]:
             quarry["supplemented-by"] = {n: supplement_type(files[n]) for n in supp}
         if "root_hash" in entry:
             quarry["verity-root-hash"] = entry["root_hash"]
-        if quarry:
-            custom[name] = {"quarry": quarry}
+        custom[name] = {"quarry": quarry}
     return custom
 
 
@@ -150,15 +157,21 @@ def published(files: dict[str, Entry], exclude: list[str]) -> dict[str, Entry]:
     return kept
 
 
-def release_version(files: dict[str, Entry]) -> str:
-    """Return the version of the release, which all its versioned files share.
+def file_versions(files: dict[str, Entry]) -> dict[str, str]:
+    """Return the version of each file, which is the one of its image.
 
-    A build pipeline expects one version per release, which every published name contains.
+    A build pipeline reads a release by these versions, which every published name contains. The images
+    of a release can have different versions, such as components that update separately. A file without
+    a version, which a rule outside tine may publish, takes the release's version, so the release then
+    has to have exactly one.
     """
     versions = sorted({e["version"] for e in files.values() if "version" in e})
-    if len(versions) != 1:
-        raise SystemExit(f"targets: a release has exactly one version, its files have {versions}")
-    return versions[0]
+    if not versions:
+        raise SystemExit("targets: a release needs at least one file with a version")
+    unversioned = sorted(n for n, e in files.items() if "version" not in e)
+    if unversioned and len(versions) != 1:
+        raise SystemExit(f"targets: the files {unversioned} have no version, and the release has {versions}")
+    return {n: e.get("version", versions[0]) for n, e in files.items()}
 
 
 def hardhat_transfer_args(dirs: list[str]) -> list[str]:
@@ -180,6 +193,7 @@ def hardhat_transfer_args(dirs: list[str]) -> list[str]:
 def write_targets(args: argparse.Namespace) -> None:
     description = json.loads(Path(args.artifacts).read_text(encoding="utf-8"))
     files: dict[str, Entry] = published(description["files"], args.exclude)
+    versions = file_versions(files)
     with tempfile.TemporaryDirectory(prefix="targets-stage.") as tmp:
         # The published files are staged as symlinks. hardhat follows them for files named on its
         # command line.
@@ -191,7 +205,7 @@ def write_targets(args: argparse.Namespace) -> None:
         # The custom marks go beside the stage, not in it, so no published name can collide with them.
         custom_path = Path(tmp) / "custom.json"
         custom_path.write_text(
-            json.dumps(custom_marks(files), indent=1, sort_keys=True) + "\n",
+            json.dumps(custom_marks(files, versions), indent=1, sort_keys=True) + "\n",
             encoding="utf-8",
         )
 
@@ -203,8 +217,6 @@ def write_targets(args: argparse.Namespace) -> None:
             "--unsigned",
             "--custom-from",
             os.fspath(custom_path),
-            "--custom-version",
-            release_version(files),
             "-o",
             os.fspath(Path(args.output).absolute()),
         ]

@@ -40,6 +40,7 @@ FILES: dict[str, targets.Entry] = {
     f"{BASE}.cdx.json": {"image": BASE, "kind": "sbom", "subkind": "cyclonedx"},
     f"{BASE}.pkgdb.sqlite": {"image": BASE, "kind": "pkgdb", "subkind": "rpm"},
     f"{BASE}.usr.Uapi16Manifest": {"image": BASE, "kind": "listing", "subkind": "uapi16manifest"},
+    f"{BASE}.verity.crt": {"image": BASE, "kind": "certificate", "subkind": "verity"},
     f"{BASE}.initrd.spdx.json": {"image": f"{BASE}.initrd", "kind": "sbom", "subkind": "spdx"},
     f"{BASE}.initrd.pkgdb.sqlite": {"image": f"{BASE}.initrd", "kind": "pkgdb", "subkind": "rpm"},
     f"{EXT}.sysext.raw": {
@@ -49,6 +50,7 @@ FILES: dict[str, targets.Entry] = {
         "root_hash": "f" * 64,
     },
     f"{EXT}.sysext.roothash": {"image": f"{EXT}.sysext", "kind": "roothash"},
+    f"{EXT}.sysext.verity.crt": {"image": f"{EXT}.sysext", "kind": "certificate", "subkind": "verity"},
     f"{EXT}.spdx.json": {"image": f"{EXT}.sysext", "kind": "sbom", "subkind": "spdx"},
     f"{EXT}.pkgdb.sqlite": {"image": f"{EXT}.sysext", "kind": "pkgdb", "subkind": "rpm"},
     f"{BOTH}.raw": {"image": BOTH, "kind": "extension", "subkind": "sysext+confext", "root_hash": "e" * 64},
@@ -74,13 +76,22 @@ class TestSupplements(unittest.TestCase):
     def test_usr_partition_brings_verity_and_listings(self) -> None:
         self.assertEqual(
             sorted(targets.supplements(USR, FILES)),
-            sorted([VERITY, VERITY_SIG, f"{BASE}.spdx.json", f"{BASE}.cdx.json", f"{BASE}.pkgdb.sqlite"]),
+            sorted(
+                [
+                    VERITY,
+                    VERITY_SIG,
+                    f"{BASE}.verity.crt",
+                    f"{BASE}.spdx.json",
+                    f"{BASE}.cdx.json",
+                    f"{BASE}.pkgdb.sqlite",
+                ]
+            ),
         )
 
-    def test_extension_brings_its_listings(self) -> None:
+    def test_extension_brings_its_verity_certificate_and_listings(self) -> None:
         self.assertEqual(
             sorted(targets.supplements(f"{EXT}.sysext.raw", FILES)),
-            [f"{EXT}.pkgdb.sqlite", f"{EXT}.spdx.json"],
+            [f"{EXT}.pkgdb.sqlite", f"{EXT}.spdx.json", f"{EXT}.sysext.verity.crt"],
         )
         self.assertEqual(targets.supplements(f"{BOTH}.raw", FILES), [f"{BOTH}.spdx.json"])
 
@@ -104,6 +115,10 @@ class TestSupplements(unittest.TestCase):
             targets.supplement_type({"image": BASE, "kind": "pkgdb", "subkind": "rpm"}),
             {"type": "application/vnd.amutable.pkgdb"},
         )
+        self.assertEqual(
+            targets.supplement_type({"image": BASE, "kind": "certificate", "subkind": "verity"}),
+            {"type": "application/pem-certificate-chain"},
+        )
         self.assertEqual(targets.supplement_type({"image": BASE, "kind": "partition", "subkind": "usr"}), {})
 
 
@@ -116,6 +131,7 @@ class TestMarks(unittest.TestCase):
             f"{BASE}.raw",
             f"{BASE}.spdx.json",
             f"{EXT}.sysext.roothash",
+            f"{EXT}.sysext.verity.crt",
             f"{PORTABLE}.roothash",
         ):
             self.assertFalse(targets.is_update(FILES[name], FILES), name)
@@ -129,15 +145,18 @@ class TestMarks(unittest.TestCase):
         self.assertTrue(targets.is_update(files[f"{EXT}.sysext.raw"], files))
 
     def test_custom_marks(self) -> None:
-        custom = targets.custom_marks(targets.published(FILES, EXCLUDE))
+        files = targets.published(FILES, EXCLUDE)
+        custom = targets.custom_marks(files, targets.file_versions(files))
         self.assertNotIn(f"{BASE}.raw", custom)
         self.assertEqual(
             custom[USR]["quarry"],
             {
+                "version": VERSION,
                 "update": True,
                 "supplemented-by": {
                     VERITY: {},
                     VERITY_SIG: {},
+                    f"{BASE}.verity.crt": {"type": "application/pem-certificate-chain"},
                     f"{BASE}.cdx.json": {"type": "application/vnd.cyclonedx+json"},
                     f"{BASE}.pkgdb.sqlite": {"type": "application/vnd.amutable.pkgdb"},
                     f"{BASE}.spdx.json": {"type": "application/spdx+json"},
@@ -145,9 +164,8 @@ class TestMarks(unittest.TestCase):
                 "verity-root-hash": HASH,
             },
         )
-        self.assertNotIn(
-            f"{BASE}.spdx.json", custom, "a plain file needs no marks; the version is hardhat's"
-        )
+        # A plain file has only its version.
+        self.assertEqual(custom[f"{BASE}.spdx.json"], {"quarry": {"version": VERSION}})
         self.assertEqual(custom[f"{EXT}.sysext.raw"]["quarry"]["verity-root-hash"], "f" * 64)
 
 
@@ -171,22 +189,31 @@ class TestSelected(unittest.TestCase):
 
 class TestVersion(unittest.TestCase):
     def test_one_version(self) -> None:
-        self.assertEqual(targets.release_version(FILES), VERSION)
+        self.assertEqual(set(targets.file_versions(FILES).values()), {VERSION})
 
     def test_unversioned_files_follow_the_release(self) -> None:
         files: dict[str, targets.Entry] = FILES | {"foreign.txt": {"image": "foreign", "kind": "listing"}}
-        self.assertEqual(targets.release_version(files), VERSION)
+        self.assertEqual(targets.file_versions(files)["foreign.txt"], VERSION)
 
     def test_mixed_versions(self) -> None:
         files: dict[str, targets.Entry] = FILES | {
             "old.raw": {"image": "old", "kind": "portable", "version": "1"}
         }
-        with self.assertRaisesRegex(SystemExit, "exactly one version"):
-            targets.release_version(files)
+        versions = targets.file_versions(files)
+        self.assertEqual(versions["old.raw"], "1")
+        self.assertEqual(versions[USR], VERSION)
+
+    def test_unversioned_file_of_mixed_versions(self) -> None:
+        files: dict[str, targets.Entry] = FILES | {
+            "old.raw": {"image": "old", "kind": "portable", "version": "1"},
+            "foreign.txt": {"image": "foreign", "kind": "listing"},
+        }
+        with self.assertRaisesRegex(SystemExit, "have no version"):
+            targets.file_versions(files)
 
     def test_no_version(self) -> None:
-        with self.assertRaisesRegex(SystemExit, "exactly one version"):
-            targets.release_version({"foreign.txt": {"image": "foreign", "kind": "listing"}})
+        with self.assertRaisesRegex(SystemExit, "at least one file with a version"):
+            targets.file_versions({"foreign.txt": {"image": "foreign", "kind": "listing"}})
 
 
 class TestHardhatArgs(unittest.TestCase):
@@ -264,11 +291,14 @@ class TestCmdTargets(unittest.TestCase):
             self.assertIn("--unsigned", called["argv"])
             self.assertNotIn("--keystore", called["argv"])
             self.assertIn(f"sysupdate.d={transfers}", called["argv"])
-            self.assertEqual(called["argv"][called["argv"].index("--custom-version") + 1], VERSION)
+            # The versions are marks of their own, not hardhat's.
+            self.assertNotIn("--custom-version", called["argv"])
             # Every published file but the excluded one is read through the stage.
             expected = {n: n for n in FILES if n != f"{BASE}.raw"}
             self.assertEqual(called["named"], expected)
-            self.assertEqual(called["custom"], targets.custom_marks(targets.published(FILES, EXCLUDE)))
+            published = targets.published(FILES, EXCLUDE)
+            versions = targets.file_versions(published)
+            self.assertEqual(called["custom"], targets.custom_marks(published, versions))
 
 
 if __name__ == "__main__":

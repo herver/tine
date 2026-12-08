@@ -909,6 +909,11 @@ The `files` key maps each published name to an entry with these fields:
   - `extension` with its classes as its subkind, `sysext`, `confext` or `sysext+confext`.
   - `portable`, which has no subkind.
   - `roothash` is the verity root hash file of an extension or a portable image and has no subkind.
+  - `certificate` with what it verifies as its subkind. `verity` is the PEM certificate of the
+    `verity_key` that signed the verity partitions of a disk, an extension or a portable image, published
+    as `<image>.verity.crt` next to them. systemd verifies with it in userspace from `/etc/verity.d/`, and
+    systemd-keyring-setup enrolls it into the kernel's dm-verity keyring at boot when it is passed as the
+    credential `keyring-setup.dm-verity.<name>`.
   - `sbom` with the format as its subkind, `spdx` or `cyclonedx`.
   - `pkgdb` with the package system as its subkind, `rpm`, `deb` or `pacman`.
   - `listing` with the subkind `uapi16manifest`.
@@ -1227,6 +1232,34 @@ order the build after it below the one before it, and no tag names the declared 
 anyway. For the same reason a declared base is never spelled bare, not even standing on a tag: only the
 version a tag itself names can be, since two builds of a declared base have to stay distinguishable.
 `":"` is not a character a version accepts, so neither spelling can collide with one meant literally.
+
+Images of one project that have their own declared bases can also take versions from tags with a
+prefix, such as `k8s-v1.36.0`. The project lists the prefixes in tine.toml, and `bin/tine` then also
+writes the version and count of each prefix's latest tag as `version-tag-<prefix>` and
+`version-count-<prefix>`:
+
+```toml
+[buckconfig.tine]
+version-tag-prefixes = "k8s, cilium"
+```
+
+`image.resolve_version()` takes the prefix as an argument next to `"auto:<base>"`. The tag applies if
+its version is the base or ends with `-<base>`, and the version then renders like `"auto"` does from
+the `v*` tags. A tag of another base, such as one from before the base moved, or no tag, leaves the
+declared base:
+
+```Starlark
+K8S_VERSION = image.resolve_version("Kubernetes images", "auto:1.36.0", tag_prefix = "k8s")
+```
+
+| latest `k8s-v*` tag         | at the tag               | 3 commits past it                       |
+|-----------------------------|--------------------------|-----------------------------------------|
+| none, or `k8s-v1.35.0`      | `1.36.0^43-08f2c4d9ab7e` | `1.36.0^46-08f2c4d9ab7e`                |
+| `k8s-v1.36.0`               | `1.36.0`                 | `1.36.0^3-08f2c4d9ab7e`                 |
+| `k8s-v26.12.24-0030-1.36.0` | `26.12.24-0030-1.36.0`   | `26.12.24-0030-1.36.0^3-08f2c4d9ab7e`   |
+
+The last form lets a build pipeline tag nightlies by date while their version still shows the base.
+Such versions sort above all others, so they belong into an update repository of their own.
 
 Every image macro resolves it as it declares the target, so the components are read where the image is
 declared and only the packages that declare one re-read them when the version moves. `image.disk`
